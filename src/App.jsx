@@ -242,6 +242,13 @@ function normalizeStatus(raw) {
   if (s.includes("active")) return "Active";
   return String(raw).trim();
 }
+const MEMBER_STATUSES = ["Active", "Application Submitted", "Future Disenrollment", "Rapid Disenrollment", "Term", "Cancelled", "No status"];
+// Same recognition as normalizeStatus, except a blank value is kept as its own "No status"
+// entry instead of being treated as Active.
+function normalizeMemberStatus(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return "No status";
+  return normalizeStatus(raw);
+}
 function statusBucket(status) {
   const s = String(status || "").toLowerCase();
   if (s === "active" || s === "future disenrollment") return "active";
@@ -1244,7 +1251,7 @@ export default function App() {
         clientName: rowClientName,
         // No status column just means this is a clean, already-active-only
         // roster — default to Active rather than blocking the upload.
-        status: memberMapping.status ? normalizeStatus(r[memberMapping.status]) : "Active",
+        status: memberMapping.status ? normalizeMemberStatus(r[memberMapping.status]) : "Active",
         agent: override ? override.agentName : resolvedAgent,
         planName: memberMapping.planName ? String(r[memberMapping.planName] ?? "").trim() : "",
         pbp: memberMapping.pbp ? String(r[memberMapping.pbp] ?? "").trim() : "",
@@ -1259,7 +1266,7 @@ export default function App() {
     const seen = new Set();
     const before = memberRows.length;
     memberRows = memberRows.filter((r) => {
-      const key = r.carrier + "::" + normalizeClientKey(r.clientName);
+      const key = r.carrier + "::" + normalizeClientKey(r.clientName) + "::" + (r.effectiveDate || "");
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
@@ -1312,9 +1319,18 @@ export default function App() {
       // Group matching clients by carrier + status, then update each group in
       // one request (chunked) instead of one request per client — this is
       // the part that used to take thousands of round-trips for a big file.
+      // One final status per client (latest effective date wins), so a client with an old
+      // Term row and a newer Active row isn't flipped back and forth. "No status" rows never
+      // overwrite a known status on a commission record.
+      const finalByClient = {};
+      memberRows.filter((r) => r.status !== "No status").forEach((r) => {
+        const k = r.carrier + "::" + normalizeClientKey(r.clientName);
+        if (!finalByClient[k] || (r.effectiveDate || "") >= (finalByClient[k].effectiveDate || "")) finalByClient[k] = r;
+      });
+      const finalStatusRows = Object.values(finalByClient);
       const groups = {};
       let updatedCount = 0;
-      memberRows.forEach((r) => {
+      finalStatusRows.forEach((r) => {
         const matches = records.filter((rec) => rec.carrier === r.carrier && normalizeClientKey(rec.clientName) === normalizeClientKey(r.clientName));
         if (matches.length === 0) return;
         if (!groups[r.carrier]) groups[r.carrier] = {};
@@ -1339,7 +1355,7 @@ export default function App() {
       }
       if (updatedCount > 0) {
         const statusByKey = {};
-        memberRows.forEach((r) => { statusByKey[r.carrier + "::" + normalizeClientKey(r.clientName)] = r.status; });
+        finalStatusRows.forEach((r) => { statusByKey[r.carrier + "::" + normalizeClientKey(r.clientName)] = r.status; });
         setRecords((prev) => prev.map((rec) => {
           const key = rec.carrier + "::" + normalizeClientKey(rec.clientName);
           return statusByKey[key] ? { ...rec, status: statusByKey[key] } : rec;
@@ -1841,26 +1857,83 @@ export default function App() {
     });
     return map;
   }, [membershipRecords, batchById]);
-  const activeMembersList = useMemo(() => {
+  // ---- Membership model ----
+  // Every policy (carrier + client + effective date) from the latest upload of each carrier
+  // and source, with its status. If the same policy is in two sources, the newest upload wins.
+  const [membershipScope, setMembershipScope] = useState("range");
+  const allCurrentPolicies = useMemo(() => {
+    const upl = (r) => { const b = batchById[r.uploadBatchId]; return b ? new Date(b.uploadedAt).getTime() : 0; };
     const rows = membershipRecords.filter((r) => {
       const key = normalizeNameKey(r.carrier) + "::" + normalizeNameKey(r.sourceLabel || "");
-      return latestBatchIdByCarrierSource[key] === r.uploadBatchId &&
-        (filterCarrier === "All" || r.carrier === filterCarrier) &&
-        (filterAgent === "All" || (r.agent && normalizeClientKey(r.agent) === normalizeClientKey(filterAgent))) &&
-        // Effective date filtering, only when the range is set AND this row
-        // actually has an effective date to check — rows without one (an
-        // optional field) stay unaffected rather than getting dropped.
-        (!(dateFrom && dateTo) || !r.effectiveDate || (r.effectiveDate >= dateFrom && r.effectiveDate <= dateTo));
-    });
+      return latestBatchIdByCarrierSource[key] === r.uploadBatchId;
+    }).sort((a, b) => upl(b) - upl(a));
     const seen = new Set();
     return rows.filter((r) => {
-      const dedupKey = r.carrier + "::" + normalizeClientKey(r.clientName);
-      if (seen.has(dedupKey)) return false;
-      seen.add(dedupKey);
+      const k = r.carrier + "::" + normalizeClientKey(r.clientName) + "::" + (r.effectiveDate || "");
+      if (seen.has(k)) return false;
+      seen.add(k);
       return true;
     });
-  }, [membershipRecords, latestBatchIdByCarrierSource, filterCarrier, filterAgent, dateFrom, dateTo]);
+  }, [membershipRecords, latestBatchIdByCarrierSource, batchById]);
+  // The date range applies to each policy's effective date; rows with no effective date stay in.
+  const scopedPolicies = useMemo(() => {
+    if (membershipScope === "all") return allCurrentPolicies;
+    return allCurrentPolicies.filter((r) => !r.effectiveDate || ((!dateFrom || r.effectiveDate >= dateFrom) && (!dateTo || r.effectiveDate <= dateTo)));
+  }, [allCurrentPolicies, membershipScope, dateFrom, dateTo]);
+  const membershipPolicies = useMemo(() => scopedPolicies.filter((r) =>
+    (filterCarrier === "All" || r.carrier === filterCarrier) &&
+    (filterAgent === "All" || (r.agent && normalizeClientKey(r.agent) === normalizeClientKey(filterAgent)))
+  ), [scopedPolicies, filterCarrier, filterAgent]);
+  const policiesByClient = useMemo(() => {
+    const m = {};
+    allCurrentPolicies.forEach((r) => { const k = normalizeClientKey(r.clientName); (m[k] || (m[k] = [])).push(r); });
+    return m;
+  }, [allCurrentPolicies]);
+  // A future disenrollment only means the member is leaving THAT policy. If the same client
+  // has another Active or newly submitted policy starting on or after it, they are moving.
+  function futureOutcome(r) {
+    const others = policiesByClient[normalizeClientKey(r.clientName)] || [];
+    const moving = others.some((o) => o !== r && (o.carrier !== r.carrier || o.effectiveDate !== r.effectiveDate) && (o.status === "Active" || o.status === "Application Submitted") && (o.effectiveDate || "") >= (r.effectiveDate || ""));
+    return moving ? "Moving to another plan" : "Leaving the book";
+  }
+  const withOutcome = (rows) => rows.map((r) => (r.status === "Future Disenrollment" ? { ...r, outcome: futureOutcome(r) } : r));
+  const membershipStats = useMemo(() => {
+    const counts = {};
+    MEMBER_STATUSES.forEach((st) => { counts[st] = 0; });
+    let other = 0, moving = 0, leaving = 0;
+    membershipPolicies.forEach((r) => {
+      if (counts[r.status] !== undefined) counts[r.status] += 1; else other += 1;
+      if (r.status === "Future Disenrollment") { if (futureOutcome(r) === "Moving to another plan") moving += 1; else leaving += 1; }
+    });
+    const total = membershipPolicies.length;
+    const tookEffect = counts["Active"] + counts["Future Disenrollment"] + counts["Rapid Disenrollment"] + counts["Term"];
+    return { counts, other, total, tookEffect, moving, leaving, enrolled: counts["Active"] + counts["Future Disenrollment"], rapid: counts["Rapid Disenrollment"] };
+  }, [membershipPolicies, policiesByClient]);
+  // Currently enrolled = Active + Future Disenrollment, one row per client and carrier.
+  const activeMembersList = useMemo(() => {
+    const seen = new Set();
+    return membershipPolicies.filter((r) => statusBucket(r.status) === "active").filter((r) => {
+      const k = r.carrier + "::" + normalizeClientKey(r.clientName);
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  }, [membershipPolicies]);
   const totalActiveMembers = activeMembersList.length;
+  const agentMembershipStats = useMemo(() => {
+    const m = {};
+    scopedPolicies.forEach((r) => {
+      if (!r.agent) return;
+      const name = resolveAgentName(r.agent, "", "", "");
+      const a = m[name] || (m[name] = { entries: 0, enrolled: 0, rapid: 0, tookEffect: 0, counts: {} });
+      a.entries += 1;
+      a.counts[r.status] = (a.counts[r.status] || 0) + 1;
+      if (statusBucket(r.status) === "active") a.enrolled += 1;
+      if (r.status === "Rapid Disenrollment") a.rapid += 1;
+      if (r.status === "Active" || r.status === "Future Disenrollment" || r.status === "Rapid Disenrollment" || r.status === "Term") a.tookEffect += 1;
+    });
+    return m;
+  }, [scopedPolicies, agentLookupMaps]);
   const inactivePolicyCount = useMemo(() => filteredMembershipLatest.filter((r) => statusBucket(r.status) === "inactive").length, [filteredMembershipLatest]);
 
   // Period badges shown in the corner of each card, so nothing is left to
@@ -1877,15 +1950,30 @@ export default function App() {
   }, [dateFrom, dateTo, ytdStart]);
   const asOfTodayLabel = (dateFrom && dateTo) ? `Eff. ${fmtMonthDay(dateFrom)}–${fmtMonthDay(dateTo)}` : "As of today";
   const allTimeLabel = "All time";
+  const membershipPeriodLabel = useMemo(() => {
+    if (membershipScope === "all") return "All time";
+    if (dateFrom && dateTo) return `Eff. ${fmtMonthDay(dateFrom)}–${fmtMonthDay(dateTo)}`;
+    if (dateFrom === ytdStart) return "Eff. YTD";
+    if (dateFrom) return `Eff. since ${fmtMonthDay(dateFrom)}`;
+    return "All time";
+  }, [membershipScope, dateFrom, dateTo, ytdStart]);
   const membershipDrillDownData = useMemo(() => {
     if (!membershipDrillDown) return null;
-    if (membershipDrillDown.type === "total") return { title: `Active members — ${asOfTodayLabel}`, rows: activeMembersList };
-    if (membershipDrillDown.type === "agent") {
-      const rows = activeMembersList.filter((r) => resolveAgentName(r.agent, "", "", "") === membershipDrillDown.agentName);
-      return { title: `${membershipDrillDown.agentName} — active members`, rows };
+    const dd = membershipDrillDown;
+    const matchStatus = (r, st) => (st === "all" ? true : st === "Other" ? !MEMBER_STATUSES.includes(r.status) : r.status === st);
+    if (dd.type === "total") return { title: `Currently enrolled — ${membershipPeriodLabel}`, rows: withOutcome(activeMembersList) };
+    if (dd.type === "all") return { title: `All entries — ${membershipPeriodLabel}`, rows: withOutcome(membershipPolicies) };
+    if (dd.type === "status") return { title: `${dd.status} — ${membershipPeriodLabel}`, rows: withOutcome(membershipPolicies.filter((r) => matchStatus(r, dd.status))) };
+    if (dd.type === "agent") {
+      const rows = activeMembersList.filter((r) => resolveAgentName(r.agent, "", "", "") === dd.agentName);
+      return { title: `${dd.agentName} — currently enrolled`, rows: withOutcome(rows) };
+    }
+    if (dd.type === "agentStatus") {
+      const rows = scopedPolicies.filter((r) => r.agent && resolveAgentName(r.agent, "", "", "") === dd.agentName && matchStatus(r, dd.status));
+      return { title: `${dd.agentName} — ${dd.status === "all" ? "all entries" : dd.status} — ${membershipPeriodLabel}`, rows: withOutcome(rows) };
     }
     return null;
-  }, [membershipDrillDown, activeMembersList, asOfTodayLabel]);
+  }, [membershipDrillDown, activeMembersList, membershipPolicies, scopedPolicies, membershipPeriodLabel, policiesByClient]);
   const drillDownCarrierOptions = useMemo(() => {
     if (!membershipDrillDownData) return [];
     return [...new Set(membershipDrillDownData.rows.map((r) => r.carrier))].sort();
@@ -1924,14 +2012,12 @@ export default function App() {
   const agentSummary = useMemo(() => {
     return groupBy(records, (r) => resolveAgentName(r.agent, "", "", ""))
       .map((a) => {
-        const members = Object.values(membershipLatestByPolicy).filter((r) => r.agent && normalizeClientKey(r.agent) === normalizeClientKey(a.key));
-        const activeMembers = members.filter((r) => statusBucket(r.status) === "active").length;
-        const inactiveMembers = members.filter((r) => statusBucket(r.status) === "inactive").length;
-        return { ...a, activeMembers, inactiveMembers };
+        const st = agentMembershipStats[a.key] || { entries: 0, enrolled: 0, rapid: 0 };
+        return { ...a, activeMembers: st.enrolled, rapid: st.rapid, entries: st.entries, rapidRate: st.entries ? (st.rapid / st.entries) * 100 : null };
       })
       .filter((a) => a.key.toLowerCase().includes(agentSearch.toLowerCase()))
       .sort((a, b) => b.revenue - a.revenue);
-  }, [records, membershipLatestByPolicy, agentSearch, agentLookupMaps]);
+  }, [records, agentMembershipStats, agentSearch, agentLookupMaps]);
   // ---------- MONTHLY PRODUCTION (members by effective-date month) ----------
   // Production = distinct clients (carrier + client name) from each carrier/source's latest
   // production upload, counted in the month of their effective date. Rows without a usable
@@ -1945,11 +2031,11 @@ export default function App() {
     membershipRecords.forEach((r) => {
       const key = normalizeNameKey(r.carrier) + "::" + normalizeNameKey(r.sourceLabel || "");
       if (latestBatchIdByCarrierSource[key] !== r.uploadBatchId) return;
-      if (!r.effectiveDate || !r.carrier) return;
+      if (!r.effectiveDate || !r.carrier || r.status === "Cancelled") return;
       const ym = String(r.effectiveDate).slice(0, 7);
       const yr = Number(ym.slice(0, 4));
       if (!(yr >= 2015 && yr <= nowYear + 1)) return;
-      const dedupKey = r.carrier + "::" + normalizeClientKey(r.clientName);
+      const dedupKey = r.carrier + "::" + normalizeClientKey(r.clientName) + "::" + r.effectiveDate;
       if (seen.has(dedupKey)) return;
       seen.add(dedupKey);
       monthSet.add(ym);
@@ -2113,6 +2199,7 @@ export default function App() {
     membershipRecords.forEach((r) => {
       const key = normalizeNameKey(r.carrier) + "::" + normalizeNameKey(r.sourceLabel || "");
       if (latestBatchIdByCarrierSource[key] !== r.uploadBatchId) return;
+      if (statusBucket(r.status) !== "active") return;
       seen.add(r.carrier + "::" + normalizeClientKey(r.clientName));
     });
     return { yr, months, list, agents: byName, company, membersOnFile: seen.size };
@@ -3328,24 +3415,35 @@ export default function App() {
                     <StatCard label="Carriers" value={activeCarrierCount} tone="ink" period={allTimeLabel} onClick={() => { setSelectedCarrier(null); setView("carriers"); }} />
                     <StatCard label="Agents" value={activeAgentCount} tone="ink" period={commissionPeriodLabel} onClick={() => { setSelectedAgent(null); setView("agents"); }} />
                   </div>
-                  <p className="pt-hint" style={{ marginTop: 6 }}>Active membership counts now live in Active Members below — always reflecting your most recent production upload for each carrier.</p>
+                  <p className="pt-hint" style={{ marginTop: 6 }}>Membership counts live in the Membership section below, always reflecting your most recent production upload for each carrier and source.</p>
                 </div>
 
                 <div className="pt-stat-section">
-                  <div className="pt-stat-section-label">Active members</div>
-                  <div className="pt-cards pt-cards-1">
-                    <StatCard label="Total active members" value={totalActiveMembers.toLocaleString()} tone="ink" period={asOfTodayLabel} onClick={() => openMembershipDrillDown({ type: "total" })} />
+                  <div className="pt-row-between" style={{ alignItems: "center", marginBottom: 6 }}>
+                    <div className="pt-stat-section-label" style={{ marginBottom: 0 }}>Membership</div>
+                    <select value={membershipScope} onChange={(e) => setMembershipScope(e.target.value)} style={{ maxWidth: 280 }}>
+                      <option value="range">Effective dates in the dashboard range</option>
+                      <option value="all">All time</option>
+                    </select>
                   </div>
-                  <p className="pt-hint" style={{ marginTop: -10, marginBottom: 16 }}>From your production statements, completely separate from commission data. Always uses whoever's in the most recent upload for each carrier and source. If you map an Effective Date column on import, setting a Paid From/To range narrows this to clients within your current active list whose effective date falls in that range — anyone without an effective date stays included regardless of the filter.</p>
+                  <div className="pt-cards pt-cards-3">
+                    <StatCard label="Total entries" value={membershipStats.total.toLocaleString()} tone="ink" period={membershipPeriodLabel} caption="Every status, one row per policy" onClick={() => openMembershipDrillDown({ type: "all" })} />
+                    <StatCard label="Currently enrolled" value={totalActiveMembers.toLocaleString()} tone="ink" period={membershipPeriodLabel} caption="Active + Future Disenrollment, one per client and carrier" onClick={() => openMembershipDrillDown({ type: "total" })} />
+                    <StatCard label="Rapid disenrollment rate" value={fmtPct(membershipStats.total ? (membershipStats.rapid / membershipStats.total) * 100 : null)} tone="ink" period={membershipPeriodLabel} caption={membershipStats.rapid.toLocaleString() + " of " + membershipStats.total.toLocaleString() + " entries" + (membershipStats.tookEffect ? " · " + fmtPct((membershipStats.rapid / membershipStats.tookEffect) * 100) + " of policies that took effect" : "")} onClick={() => openMembershipDrillDown({ type: "status", status: "Rapid Disenrollment" })} />
+                  </div>
+                  <div className="pt-cards pt-cards-4" style={{ marginTop: 10 }}>
+                    {MEMBER_STATUSES.map((st) => (
+                      <StatCard key={st} label={st} value={membershipStats.counts[st].toLocaleString()} tone="ink" caption={(membershipStats.total ? fmtPct((membershipStats.counts[st] / membershipStats.total) * 100) + " of entries" : "") + (st === "Future Disenrollment" && membershipStats.counts[st] ? " · " + membershipStats.moving + " moving to another plan, " + membershipStats.leaving + " leaving the book" : "")} onClick={() => openMembershipDrillDown({ type: "status", status: st })} />
+                    ))}
+                    {membershipStats.other > 0 && <StatCard label="Other status" value={membershipStats.other.toLocaleString()} tone="ink" caption="Not one of the seven above" onClick={() => openMembershipDrillDown({ type: "status", status: "Other" })} />}
+                  </div>
+                  <p className="pt-hint" style={{ marginTop: 6, marginBottom: 16 }}>From your production statements, separate from commission data. Uses the latest upload for each carrier and source, with one row per policy. The date range applies to each policy's effective date. Cancelled means the application never took effect; Term means it did and later ended. A Future Disenrollment only means leaving that policy: it is marked "moving" when the same client has another Active or Submitted policy starting on or after it. The rapid rate is rapid disenrollments divided by all entries, with the share of policies that actually took effect (Active, Future, Rapid and Term) shown beside it.</p>
                 </div>
                 {unclassifiedCommissionCount > 0 && (
                   <p className="pt-hint" style={{ marginTop: -10, marginBottom: 16 }}>{unclassifiedCommissionCount} row(s) couldn't be classified as First Year or Renewal — usually means Commission Type and Effective Date weren't both mapped on that import. Their revenue still counts in Net Revenue, just not in the First Year/Renewal split.</p>
                 )}
                 {membershipRecords.length === 0 && (
-                  <p className="pt-hint" style={{ marginTop: -10, marginBottom: 16 }}>Active/Inactive policy counts will populate once you import a production/membership statement.</p>
-                )}
-                {membershipRecords.length > 0 && pendingPolicyCount > 0 && (
-                  <p className="pt-hint" style={{ marginTop: -10, marginBottom: 16 }}>{pendingPolicyCount} polic{pendingPolicyCount === 1 ? "y" : "ies"} in "Application Submitted" or "Cancelled" status — not counted as Active or Inactive since neither is a confirmed outcome yet.</p>
+                  <p className="pt-hint" style={{ marginTop: -10, marginBottom: 16 }}>Membership counts will populate once you import a production/membership statement.</p>
                 )}
 
                 <div className="pt-card">
@@ -3391,7 +3489,7 @@ export default function App() {
                 <h3 style={{ margin: 0 }}>{membershipDrillDownData.title}</h3>
                 <button className="pt-btn ghost small" onClick={() => setMembershipDrillDown(null)}><X size={14} /></button>
               </div>
-              <p className="pt-hint" style={{ marginBottom: 12 }}>{membershipDrillDownData.rows.length} client(s) — from production statements only, respecting your current Carrier/Agent filters.</p>
+              <p className="pt-hint" style={{ marginBottom: 12 }}>{membershipDrillDownData.rows.length} {membershipDrillDownData.rows.length === 1 ? "entry" : "entries"} — from production statements only. The dashboard Carrier and Agent filters apply from the dashboard; the agent pages ignore them.</p>
               <div className="pt-filters" style={{ marginBottom: 14 }}>
                 <div className="pt-filter">
                   <label>Carrier</label>
@@ -3422,7 +3520,7 @@ export default function App() {
                 <p className="pt-hint">No matching clients.</p>
               ) : (
                 <table className="pt-table">
-                  <thead><tr><th>Client</th><th>Agent</th><th>Carrier</th><th>Plan</th><th>Effective date</th><th>Term date</th><th>Status</th></tr></thead>
+                  <thead><tr><th>Client</th><th>Agent</th><th>Carrier</th><th>Plan</th><th>Effective date</th><th>Term date</th><th>Status</th>{filteredDrillDownRows.some((r) => r.outcome) && <th>Outcome</th>}</tr></thead>
                   <tbody>
                     {filteredDrillDownRows.map((r, i) => (
                       <tr key={i}>
@@ -3433,6 +3531,7 @@ export default function App() {
                         <td>{fmtDate(r.effectiveDate)}</td>
                         <td>{r.termDate ? fmtDate(r.termDate) : "—"}</td>
                         <td><StatusBadge status={r.status} /></td>
+                        {filteredDrillDownRows.some((x) => x.outcome) && <td>{r.outcome || "—"}</td>}
                       </tr>
                     ))}
                   </tbody>
@@ -3582,7 +3681,7 @@ export default function App() {
                 ) : (
                   <div className="pt-card">
                     <h3>Map your columns</h3>
-                    <p className="pt-hint" style={{ marginBottom: 12 }}>Match each field to a column from your file. Fields marked * are required. Upload a clean, current-active-only roster — whatever's in your most recent upload for a carrier is what counts as active. Status is optional; if there's no status column, everyone defaults to Active. Status values like "Active," "Termed," "Disenrolled," or "Cancelled" are recognized automatically if you do map one.</p>
+                    <p className="pt-hint" style={{ marginBottom: 12 }}>Match each field to a column from your file. Fields marked * are required. Upload your full book of business with every status; each policy is kept as its own row. Whatever is in your most recent upload for a carrier and source label is what counts. Status is optional: with no status column everyone defaults to Active, and a blank status on a row is saved as "No status". Recognized statuses: Active, Application Submitted, Future Disenrollment, Rapid Disenrollment, Term and Cancelled.</p>
                     <div className="pt-plantype-block" style={{ marginBottom: 14 }}>
                       <label>Source (optional — only needed if this carrier has more than one independent feed)</label>
                       <p className="pt-hint" style={{ marginBottom: 8 }}>Leave blank for a normal single-source carrier. If a carrier gets data from two separate places that shouldn't overwrite each other — like Humana from both a current upline and an old one — give each one its own consistent label (e.g. "Carepoint" and "Commission"). Each source tracks its own latest upload independently, and all of them get added together for the carrier's total.</p>
@@ -3654,7 +3753,7 @@ export default function App() {
               <div className="pt-card">
                 <input className="pt-search" placeholder="Search agents…" value={agentSearch} onChange={(e) => { setAgentSearch(e.target.value); setAgentListExpanded(false); setAgentListPage(0); }} />
                 <table className="pt-table">
-                  <thead><tr><th>Agent</th><th className="num">Commission rows</th><th className="num">Revenue</th><th className="num">Active</th><th className="num">Inactive</th></tr></thead>
+                  <thead><tr><th>Agent</th><th className="num">Commission rows</th><th className="num">Revenue</th><th className="num">Enrolled</th><th className="num">Rapid</th><th className="num">Rapid rate</th></tr></thead>
                   <tbody>
                     {(agentSearch.trim() ? agentSummary : agentSummary.slice(0, 5)).map((a) => (
                       <tr key={a.key} className="pt-clickable" onClick={() => setSelectedAgent(a.key)}>
@@ -3662,7 +3761,8 @@ export default function App() {
                         <td className="num">{a.count}</td>
                         <td className="num mono">{<Money v={a.revenue} />}</td>
                         <td className="num">{a.activeMembers}</td>
-                        <td className="num">{a.inactiveMembers}</td>
+                        <td className="num">{a.rapid}</td>
+                        <td className="num">{fmtPct(a.rapidRate)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -3680,7 +3780,8 @@ export default function App() {
                                 <td className="num">{a.count}</td>
                                 <td className="num mono">{<Money v={a.revenue} />}</td>
                                 <td className="num">{a.activeMembers}</td>
-                                <td className="num">{a.inactiveMembers}</td>
+                                <td className="num">{a.rapid}</td>
+                                <td className="num">{fmtPct(a.rapidRate)}</td>
                               </tr>
                             ))}
                           </tbody>
@@ -3694,7 +3795,7 @@ export default function App() {
                     )}
                   </div>
                 )}
-                <p className="pt-hint" style={{ marginTop: 10 }}>Active/Inactive only populate when the Agent column was mapped on a production statement import — it's optional, so some may show 0 even for agents with real membership.</p>
+                <p className="pt-hint" style={{ marginTop: 10 }}>Enrolled, Rapid and Rapid rate come from your latest production uploads and only populate when the Agent column was mapped on import. Rapid rate is rapid disenrollments divided by all of that agent's entries, using the same effective-date range as the dashboard Membership section.</p>
               </div>
               <AgentsRoiCard
                 roi={roiData}
@@ -3752,6 +3853,7 @@ export default function App() {
                     </div>
                   )}
                 </div>
+                <AgentMembershipCard agentName={selectedAgent} st={agentMembershipStats[selectedAgent]} periodLabel={membershipPeriodLabel} onOpen={(status) => openMembershipDrillDown({ type: "agentStatus", agentName: selectedAgent, status })} />
                 <AgentRoiSection agentName={selectedAgent} a={roiData.agents[selectedAgent]} graceMonths={roiGraceMonths} yr={roiData.yr} onGoManage={() => { setManageViewAll(false); setView("manage"); }} />
                 <div>
                   <div className="pt-mini-label">By carrier {agentSalesFilters.carrier && "(always shows all carriers — click to filter All sales below)"}</div>
@@ -5937,6 +6039,42 @@ function OtherIncomeManager({ cloudCfg, available, items, onAdd, onDelete }) {
   );
 }
 
+// ---- One agent's membership by status (agent profile) ----
+function AgentMembershipCard({ agentName, st, periodLabel, onOpen }) {
+  const total = st ? st.entries : 0;
+  const rapidRate = total ? (st.rapid / total) * 100 : null;
+  return (
+    <div style={{ marginTop: 18, paddingTop: 16, borderTop: "1px solid var(--border)" }}>
+      <h3 style={{ margin: "0 0 6px" }}>Membership</h3>
+      {!st ? (
+        <p className="pt-hint">No membership entries on file for {agentName} in this period. Entries come from your production uploads and need the Agent column mapped.</p>
+      ) : (
+        <>
+          <p className="pt-hint" style={{ marginBottom: 10 }}>{periodLabel}, by each policy's effective date. Click a card or a status to see the clients.</p>
+          <div className="pt-cards pt-cards-4" style={{ marginBottom: 6 }}>
+            <StatCard label="Entries" value={total.toLocaleString()} tone="ink" period={periodLabel} caption="Every status" onClick={() => onOpen("all")} />
+            <StatCard label="Currently enrolled" value={st.enrolled.toLocaleString()} tone="ink" period={periodLabel} caption="Active + Future Disenrollment" />
+            <StatCard label="Rapid disenrollments" value={st.rapid.toLocaleString()} tone="ink" period={periodLabel} caption="Gone within 3 months of enrolling" onClick={() => onOpen("Rapid Disenrollment")} />
+            <StatCard label="Rapid rate" value={fmtPct(rapidRate)} tone="ink" period={periodLabel} caption={st.tookEffect ? fmtPct((st.rapid / st.tookEffect) * 100) + " of policies that took effect" : "rapid ÷ all entries"} />
+          </div>
+          <table className="pt-table">
+            <thead><tr><th>Status</th><th className="num">Entries</th><th className="num">Share</th></tr></thead>
+            <tbody>
+              {MEMBER_STATUSES.map((s2) => {
+                const c = st.counts[s2] || 0;
+                return (
+                  <tr key={s2} className={c ? "pt-clickable" : ""} onClick={c ? () => onOpen(s2) : undefined}>
+                    <td>{s2}</td><td className="num mono">{c.toLocaleString()}</td><td className="num mono">{total ? fmtPct((c / total) * 100) : "—"}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </>
+      )}
+    </div>
+  );
+}
 function EmptyState({ onGo }) {
   return (
     <div className="pt-card pt-empty">
