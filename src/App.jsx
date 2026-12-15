@@ -1793,23 +1793,36 @@ export default function App() {
   const [dateFrom, setDateFrom] = useState(ytdStart);
   const [dateTo, setDateTo] = useState("");
 
+  const [memPreset, setMemPreset] = useState("year");
+  const [memYear, setMemYear] = useState(new Date().getFullYear());
+  const [memFrom, setMemFrom] = useState("");
+  const [memTo, setMemTo] = useState("");
+  // What the dashboard's financials follow: the payment dates (default), or the same
+  // effective-date period buttons the Membership section uses (YTD, Q1-Q4, AEP, OEP...).
+  const [finBasis, setFinBasis] = useState("paid");
+  const effFin = finBasis === "eff";
+  const finEffTest = useMemo(() => makeEffTest(memPreset, memYear, memFrom, memTo), [memPreset, memYear, memFrom, memTo]);
+
   const filteredRecords = useMemo(() => records.filter((r) =>
     (filterCarrier === "All" || r.carrier === filterCarrier) &&
     (filterAgent === "All" || resolveAgentName(r.agent, "", "", "") === filterAgent) &&
-    (!dateFrom || (r.paymentDate && r.paymentDate >= dateFrom)) &&
-    (!dateTo || (r.paymentDate && r.paymentDate <= dateTo))
-  ), [records, filterCarrier, filterAgent, dateFrom, dateTo, agentLookupMaps]);
+    (effFin ? finEffTest(r.effectiveDate) : (
+      (!dateFrom || (r.paymentDate && r.paymentDate >= dateFrom)) &&
+      (!dateTo || (r.paymentDate && r.paymentDate <= dateTo))))
+  ), [records, filterCarrier, filterAgent, dateFrom, dateTo, agentLookupMaps, effFin, finEffTest]);
 
   // Bonuses and other income aren't tied to a carrier or an agent, so they are left out
   // while either of those filters is on. They follow the same Paid from / to dates.
   const bonusTotal = useMemo(() => {
     if (filterCarrier !== "All" || filterAgent !== "All") return 0;
+    if (effFin) return memPreset === "all" ? otherIncome.reduce((t, i) => t + i.amount, 0) : 0;
     return otherIncome.filter((i) => i.date && (!dateFrom || i.date >= dateFrom) && (!dateTo || i.date <= dateTo)).reduce((t, i) => t + i.amount, 0);
-  }, [otherIncome, filterCarrier, filterAgent, dateFrom, dateTo]);
+  }, [otherIncome, filterCarrier, filterAgent, dateFrom, dateTo, effFin, memPreset]);
   const bonusMonths = useMemo(() => {
     if (filterCarrier !== "All" || filterAgent !== "All") return [];
+    if (effFin) return memPreset === "all" ? otherIncome.filter((i) => i.date).map((i) => i.date.slice(0, 7)) : [];
     return otherIncome.filter((i) => i.date && (!dateFrom || i.date >= dateFrom) && (!dateTo || i.date <= dateTo)).map((i) => i.date.slice(0, 7));
-  }, [otherIncome, filterCarrier, filterAgent, dateFrom, dateTo]);
+  }, [otherIncome, filterCarrier, filterAgent, dateFrom, dateTo, effFin, memPreset]);
   // Bonuses are part of gross and net revenue, and count as first-year income in the averages.
   const netRevenue = useMemo(() => filteredRecords.reduce((s, r) => s + r.commissionAmount, 0) + bonusTotal, [filteredRecords, bonusTotal]);
   const chargebacks = useMemo(() => filteredRecords.filter((r) => r.commissionAmount < 0).reduce((s, r) => s + r.commissionAmount, 0), [filteredRecords]);
@@ -1899,10 +1912,6 @@ export default function App() {
   // ---- Membership model ----
   // Every policy (carrier + client + effective date) from the latest upload of each carrier
   // and source, with its status. If the same policy is in two sources, the newest upload wins.
-  const [memPreset, setMemPreset] = useState("year");
-  const [memYear, setMemYear] = useState(new Date().getFullYear());
-  const [memFrom, setMemFrom] = useState("");
-  const [memTo, setMemTo] = useState("");
   const [memCarrier, setMemCarrier] = useState("All");
   const [showAgentStatusCols, setShowAgentStatusCols] = useState(true);
   const allCurrentPolicies = useMemo(() => {
@@ -2031,6 +2040,31 @@ export default function App() {
     return Object.values(m).sort((a, b) => b.total - a.total);
   }, [scopedPolicies]);
   const [showCarrierStatusAll, setShowCarrierStatusAll] = useState(false);
+  // Company tab: the effective-date period buttons applied to the money side too.
+  // Commission rows whose policy effective date is in the period (and the chosen carrier).
+  const companyEff = useMemo(() => {
+    const rows = records.filter((r) => finEffTest(r.effectiveDate));
+    const revByCarrier = {};
+    rows.forEach((r) => { const c = r.carrier || "Unknown"; revByCarrier[c] = (revByCarrier[c] || 0) + r.commissionAmount; });
+    const sel = rows.filter((r) => memCarrier === "All" || r.carrier === memCarrier);
+    const net = sel.reduce((t, r) => t + r.commissionAmount, 0);
+    const chargebacks = sel.filter((r) => r.commissionAmount < 0).reduce((t, r) => t + r.commissionAmount, 0);
+    const carrierRows = carrierStatusRows.map((c) => ({ ...c, revenue: revByCarrier[c.carrier] || 0 }));
+    return { net, chargebacks, rowCount: sel.length, carrierRows };
+  }, [records, finEffTest, memCarrier, carrierStatusRows]);
+  // Selected agent: the same status ratios, split by carrier, for the chosen period.
+  const selectedAgentCarrierRows = useMemo(() => {
+    if (!selectedAgent) return [];
+    const m = {};
+    scopedPolicies.forEach((r) => {
+      if (!r.agent || resolveAgentName(r.agent, "", "", "") !== selectedAgent) return;
+      const c = r.carrier || "Unknown";
+      const o = m[c] || (m[c] = { carrier: c, total: 0, counts: {} });
+      o.total += 1;
+      o.counts[r.status] = (o.counts[r.status] || 0) + 1;
+    });
+    return Object.values(m).sort((a, b) => b.total - a.total);
+  }, [scopedPolicies, selectedAgent, agentLookupMaps]);
   const inactivePolicyCount = useMemo(() => filteredMembershipLatest.filter((r) => statusBucket(r.status) === "inactive").length, [filteredMembershipLatest]);
 
   // Period badges shown in the corner of each card, so nothing is left to
@@ -2039,7 +2073,7 @@ export default function App() {
     const [, m, d] = dateStr.split("-");
     return `${m}/${d}`;
   }
-  const commissionPeriodLabel = useMemo(() => {
+  const paidPeriodLabel = useMemo(() => {
     if (dateFrom && dateTo) return `${fmtMonthDay(dateFrom)}–${fmtMonthDay(dateTo)}`;
     if (dateFrom === ytdStart) return "YTD";
     if (dateFrom) return `Since ${fmtMonthDay(dateFrom)}`;
@@ -2056,6 +2090,7 @@ export default function App() {
     if (memPreset === "custom") return (memFrom || memTo) ? `Eff. ${memFrom ? fmtMonthDay(memFrom) : "…"}–${memTo ? fmtMonthDay(memTo) : "…"}` : "All time";
     return "Eff. " + memPreset.toUpperCase() + " " + memYear;
   }, [memPreset, memYear, memFrom, memTo]);
+  const commissionPeriodLabel = finBasis === "eff" ? membershipPeriodLabel : paidPeriodLabel;
   const membershipDrillDownData = useMemo(() => {
     if (!membershipDrillDown) return null;
     const dd = membershipDrillDown;
@@ -3457,24 +3492,41 @@ export default function App() {
                   <FilterSelect label="Carrier" value={filterCarrier} onChange={setFilterCarrier} options={carriersList} />
                   <FilterSelect label="Agent" value={filterAgent} onChange={setFilterAgent} options={agentsListAll} />
                   <div className="pt-filter">
+                    <label>Financials by</label>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button className={"pt-btn small " + (!effFin ? "primary" : "ghost")} onClick={() => setFinBasis("paid")}>Payment date</button>
+                      <button className={"pt-btn small " + (effFin ? "primary" : "ghost")} onClick={() => setFinBasis("eff")}>Effective date</button>
+                    </div>
+                  </div>
+                  {!effFin && (
+                  <div className="pt-filter">
                     <label>Paid from</label>
                     <input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
                   </div>
+                  )}
+                  {!effFin && (
                   <div className="pt-filter">
                     <label>Paid to</label>
                     <input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
                   </div>
-                  {(filterCarrier !== "All" || filterAgent !== "All" || dateFrom !== ytdStart || dateTo) && (
-                    <button className="pt-btn text" onClick={() => { setFilterCarrier("All"); setFilterAgent("All"); setDateFrom(ytdStart); setDateTo(""); }}>
+                  )}
+                  {(filterCarrier !== "All" || filterAgent !== "All" || dateFrom !== ytdStart || dateTo || effFin) && (
+                    <button className="pt-btn text" onClick={() => { setFilterCarrier("All"); setFilterAgent("All"); setDateFrom(ytdStart); setDateTo(""); setFinBasis("paid"); setMemPreset("year"); setMemYear(new Date().getFullYear()); }}>
                       Reset to YTD
                     </button>
                   )}
-                  {(dateFrom || dateTo) && (
+                  {!effFin && (dateFrom || dateTo) && (
                     <button className="pt-btn text" onClick={() => { setDateFrom(""); setDateTo(""); }}>
                       All time
                     </button>
                   )}
                 </div>
+                {effFin && (
+                  <div style={{ marginBottom: 12 }}>
+                    <MembershipPeriodBar preset={memPreset} setPreset={setMemPreset} year={memYear} setYear={setMemYear} years={memYears} from={memFrom} setFrom={setMemFrom} to={memTo} setTo={setMemTo} undated={undatedPolicyCount} />
+                    <p className="pt-hint" style={{ marginTop: -4 }}>Revenue, chargebacks and every financial card below now count the commission rows whose <b>policy effective date</b> falls in {membershipPeriodLabel}. Rows with no effective date only appear under All time. Bonuses have no effective date, so they are left out unless you pick All time.</p>
+                  </div>
+                )}
                 <p className="pt-hint" style={{ marginTop: -6, marginBottom: 16 }}>Opens on year to date (January 1 of this year). Paid From/To drives the commission numbers by payment date; use "All time" to see everything. Total active members stays as of today unless you set both dates, which then filters it by <b>effective date</b> instead, since production statements don't have a payment date.</p>
                 {filterCarrier !== "All" && getCarrierLogo(filterCarrier) && (
                   <div style={{ textAlign: "center", margin: "4px 0 20px" }}>
@@ -4007,7 +4059,27 @@ export default function App() {
                     </div>
                   )}
                 </div>
+                <div style={{ marginTop: 18, paddingTop: 16, borderTop: "1px solid var(--border)" }}>
+                  <MembershipPeriodBar preset={memPreset} setPreset={setMemPreset} year={memYear} setYear={setMemYear} years={memYears} from={memFrom} setFrom={setMemFrom} to={memTo} setTo={setMemTo} carriers={memCarriers} carrier={memCarrier} setCarrier={setMemCarrier} undated={undatedPolicyCount} />
+                </div>
                 <AgentMembershipCard agentName={selectedAgent} st={agentMembershipStats[selectedAgent]} periodLabel={membershipPeriodLabel + (memCarrier !== "All" ? " · " + memCarrier : "")} onOpen={(status) => openMembershipDrillDown({ type: "agentStatus", agentName: selectedAgent, status })} />
+                {selectedAgentCarrierRows.length > 0 && (
+                  <div style={{ marginTop: 14 }}>
+                    <div style={{ marginBottom: 6, fontWeight: 600 }}>Ratios by carrier <span className="pt-hint">({selectedAgentCarrierRows.length}) · {membershipPeriodLabel}</span></div>
+                    <table className="pt-table">
+                      <thead><tr><th>Carrier</th><th className="num">Entries</th>{MEMBER_STATUSES.map((st) => <th key={st} className="num">{STATUS_SHORT[st]}</th>)}</tr></thead>
+                      <tbody>
+                        {selectedAgentCarrierRows.map((c) => (
+                          <tr key={c.carrier}>
+                            <td><CarrierName carrier={c.carrier} /></td>
+                            <td className="num mono">{c.total.toLocaleString()}</td>
+                            {MEMBER_STATUSES.map((st) => <td key={st} className="num mono" title={(c.counts[st] || 0).toLocaleString() + " entries"}>{c.total ? fmtPct(((c.counts[st] || 0) / c.total) * 100) : "—"}</td>)}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
                 <AgentRoiSection agentName={selectedAgent} a={roiData.agents[selectedAgent]} graceMonths={roiGraceMonths} yr={roiData.yr} onGoManage={() => { setManageViewAll(false); setView("manage"); }} />
                 <div>
                   <div className="pt-mini-label">By carrier {agentSalesFilters.carrier && "(always shows all carriers — click to filter All sales below)"}</div>
@@ -5367,7 +5439,11 @@ export default function App() {
         )}
 
         {view === "company" && (
-          <CompanyView roi={roiData} expensesAvailable={expensesAvailable} onGoManage={() => { setManageViewAll(false); setView("manage"); }} />
+          <CompanyView roi={roiData} expensesAvailable={expensesAvailable} onGoManage={() => { setManageViewAll(false); setView("manage"); }}
+            effPanel={{
+              bar: <MembershipPeriodBar preset={memPreset} setPreset={setMemPreset} year={memYear} setYear={setMemYear} years={memYears} from={memFrom} setFrom={setMemFrom} to={memTo} setTo={setMemTo} carriers={memCarriers} carrier={memCarrier} setCarrier={setMemCarrier} undated={undatedPolicyCount} />,
+              label: membershipPeriodLabel, carrier: memCarrier, book: agentBookStats, eff: companyEff,
+            }} />
         )}
 
         {view === "marketing" && (
@@ -5796,7 +5872,47 @@ function AgentsRoiCard({ roi, expensesAvailable, graceMonths, onGraceChange, onO
 }
 
 // ---- Company tab: agency-level numbers, kept completely separate from agent ROI ----
-function CompanyView({ roi, expensesAvailable, onGoManage }) {
+function CompanyEffPanel({ p }) {
+  const [showAll, setShowAll] = useState(false);
+  const b = p.book;
+  const rows = p.eff.carrierRows;
+  const enrolled = b.counts["Active"] + b.counts["Future Disenrollment"];
+  return (
+    <div className="pt-card" style={{ marginBottom: 16 }}>
+      <h3 style={{ marginTop: 0 }}>By effective date · {p.label}{p.carrier !== "All" ? " · " + p.carrier : ""}</h3>
+      {p.bar}
+      <p className="pt-hint" style={{ marginTop: -4 }}>Commission rows and status ratios for policies whose effective date falls in this period. Bonuses and expenses have no effective date, so they stay in the all-time and year numbers below.</p>
+      <div className="pt-cards pt-cards-4" style={{ marginBottom: 10 }}>
+        <StatCard label="Net revenue" value={fmtMoney(p.eff.net)} money={p.eff.net} period={p.label} caption={p.eff.rowCount.toLocaleString() + " commission rows, net of chargebacks"} />
+        <StatCard label="Chargebacks" value={fmtMoney(p.eff.chargebacks)} money={p.eff.chargebacks} period={p.label} caption="Negative commission rows" />
+        <StatCard label="Currently enrolled" value={enrolled.toLocaleString()} tone="ink" period={p.label} caption="Active + Future Disenrollment" />
+        <StatCard label="Revenue per enrolled" value={enrolled > 0 ? fmtMoney(p.eff.net / enrolled) : "—"} tone="ink" period={p.label} caption="Net revenue ÷ currently enrolled" />
+      </div>
+      <div className="pt-cards pt-cards-4" style={{ marginBottom: 10 }}>
+        <StatCard label="Total entries" value={b.total.toLocaleString()} tone="ink" caption="Entire book for this period" />
+        {MEMBER_STATUSES.map((st) => (
+          <StatCard key={st} label={st} value={fmtPct(b.total ? (b.counts[st] / b.total) * 100 : null)} tone="ink" caption={b.counts[st].toLocaleString() + " of " + b.total.toLocaleString() + " entries"} />
+        ))}
+      </div>
+      <div style={{ margin: "12px 0 6px", fontWeight: 600 }}>By carrier <span className="pt-hint">({rows.length})</span></div>
+      <table className="pt-table">
+        <thead><tr><th>Carrier</th><th className="num">Net revenue</th><th className="num">Entries</th>{MEMBER_STATUSES.map((st) => <th key={st} className="num">{STATUS_SHORT[st]}</th>)}</tr></thead>
+        <tbody>
+          {(showAll ? rows : rows.slice(0, 5)).map((c) => (
+            <tr key={c.carrier}>
+              <td><CarrierName carrier={c.carrier} /></td>
+              <td className="num mono">{fmtMoney(c.revenue)}</td>
+              <td className="num mono">{c.total.toLocaleString()}</td>
+              {MEMBER_STATUSES.map((st) => <td key={st} className="num mono" title={(c.counts[st] || 0).toLocaleString() + " entries"}>{c.total ? fmtPct(((c.counts[st] || 0) / c.total) * 100) : "—"}</td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {rows.length > 5 && <div style={{ marginTop: 10 }}><button className="pt-btn primary small" onClick={() => setShowAll(!showAll)}>{showAll ? "Show top 5" : "View all " + rows.length + " carriers"}</button></div>}
+    </div>
+  );
+}
+function CompanyView({ roi, expensesAvailable, onGoManage, effPanel }) {
   const c = roi.company;
   const spendAll = c.agentInvAll + c.companyExpAll;
   const totalIncome = c.incomeAll + c.bonusAll;
@@ -5809,6 +5925,7 @@ function CompanyView({ roi, expensesAvailable, onGoManage }) {
   return (
     <div>
       <div className="pt-page-head"><div><h1>Company</h1><p>The agency's own numbers across all the data in the app. Net revenue is the same number as on the Dashboard; the spending comes off after it. These are kept apart from agent ROI, so platform and overhead costs never make a good agent look worse.</p></div></div>
+      {effPanel && <CompanyEffPanel p={effPanel} />}
       {!expensesAvailable ? (
         <div className="pt-card">
           <p className="pt-hint">Expenses haven't been set up yet. Open Manage data to create the table and add or upload your QuickBooks entries.</p>
