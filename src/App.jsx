@@ -265,6 +265,22 @@ function similarClientNames(nameA, nameB) {
   if (small.length < 2) return false;
   return small.every((t) => big.some((u) => tokenClose(t, u)));
 }
+const STATUS_SHORT = { "Active": "Active", "Application Submitted": "Submitted", "Future Disenrollment": "Future", "Rapid Disenrollment": "Rapid", "Term": "Term", "Cancelled": "Cancelled", "No status": "No status" };
+// Effective-date test for the membership period buttons. AEP is policies effective Jan 1;
+// OEP is policies effective Feb 1, Mar 1 or Apr 1; the quarters and the year are plain ranges.
+function makeEffTest(preset, year, from, to) {
+  const y = String(year);
+  const range = (a, b) => (eff) => !!eff && eff >= y + a && eff <= y + b;
+  if (preset === "all") return () => true;
+  if (preset === "year") return range("-01-01", "-12-31");
+  if (preset === "q1") return range("-01-01", "-03-31");
+  if (preset === "q2") return range("-04-01", "-06-30");
+  if (preset === "q3") return range("-07-01", "-09-30");
+  if (preset === "q4") return range("-10-01", "-12-31");
+  if (preset === "aep") return (eff) => eff === y + "-01-01";
+  if (preset === "oep") return (eff) => eff === y + "-02-01" || eff === y + "-03-01" || eff === y + "-04-01";
+  return (eff) => !!eff && (!from || eff >= from) && (!to || eff <= to);
+}
 const MEMBER_STATUSES = ["Active", "Application Submitted", "Future Disenrollment", "Rapid Disenrollment", "Term", "Cancelled", "No status"];
 // Same recognition as normalizeStatus, except a blank value is kept as its own "No status"
 // entry instead of being treated as Active.
@@ -1883,7 +1899,12 @@ export default function App() {
   // ---- Membership model ----
   // Every policy (carrier + client + effective date) from the latest upload of each carrier
   // and source, with its status. If the same policy is in two sources, the newest upload wins.
-  const [membershipScope, setMembershipScope] = useState("range");
+  const [memPreset, setMemPreset] = useState("year");
+  const [memYear, setMemYear] = useState(new Date().getFullYear());
+  const [memFrom, setMemFrom] = useState("");
+  const [memTo, setMemTo] = useState("");
+  const [memCarrier, setMemCarrier] = useState("All");
+  const [showAgentStatusCols, setShowAgentStatusCols] = useState(false);
   const allCurrentPolicies = useMemo(() => {
     const upl = (r) => { const b = batchById[r.uploadBatchId]; return b ? new Date(b.uploadedAt).getTime() : 0; };
     const rows = membershipRecords.filter((r) => {
@@ -1898,11 +1919,21 @@ export default function App() {
       return true;
     });
   }, [membershipRecords, latestBatchIdByCarrierSource, batchById]);
-  // The date range applies to each policy's effective date; rows with no effective date stay in.
+  // The period buttons (YTD, quarters, AEP, OEP, All time, Custom) filter on each policy's
+  // effective date. A policy with no effective date can only be placed under All time.
   const scopedPolicies = useMemo(() => {
-    if (membershipScope === "all") return allCurrentPolicies;
-    return allCurrentPolicies.filter((r) => !r.effectiveDate || ((!dateFrom || r.effectiveDate >= dateFrom) && (!dateTo || r.effectiveDate <= dateTo)));
-  }, [allCurrentPolicies, membershipScope, dateFrom, dateTo]);
+    const test = makeEffTest(memPreset, memYear, memFrom, memTo);
+    return allCurrentPolicies.filter((r) => test(r.effectiveDate));
+  }, [allCurrentPolicies, memPreset, memYear, memFrom, memTo]);
+  const undatedPolicyCount = useMemo(() => allCurrentPolicies.filter((r) => !r.effectiveDate).length, [allCurrentPolicies]);
+  const memYears = useMemo(() => {
+    const cur = new Date().getFullYear();
+    const set = new Set([cur, cur + 1]);
+    allCurrentPolicies.forEach((r) => { const y = Number((r.effectiveDate || "").slice(0, 4)); if (y >= 2015 && y <= cur + 1) set.add(y); });
+    return [...set].sort((a, b) => b - a);
+  }, [allCurrentPolicies]);
+  const memCarriers = useMemo(() => [...new Set(allCurrentPolicies.map((r) => r.carrier).filter(Boolean))].sort(), [allCurrentPolicies]);
+  const agentScopedPolicies = useMemo(() => scopedPolicies.filter((r) => memCarrier === "All" || r.carrier === memCarrier), [scopedPolicies, memCarrier]);
   const membershipPolicies = useMemo(() => scopedPolicies.filter((r) =>
     (filterCarrier === "All" || r.carrier === filterCarrier) &&
     (filterAgent === "All" || (r.agent && normalizeClientKey(r.agent) === normalizeClientKey(filterAgent)))
@@ -1968,7 +1999,7 @@ export default function App() {
   const totalActiveMembers = activeMembersList.length;
   const agentMembershipStats = useMemo(() => {
     const m = {};
-    scopedPolicies.forEach((r) => {
+    agentScopedPolicies.forEach((r) => {
       if (!r.agent) return;
       const name = resolveAgentName(r.agent, "", "", "");
       const a = m[name] || (m[name] = { entries: 0, enrolled: 0, rapid: 0, tookEffect: 0, counts: {} });
@@ -1979,7 +2010,7 @@ export default function App() {
       if (r.status === "Active" || r.status === "Future Disenrollment" || r.status === "Rapid Disenrollment" || r.status === "Term") a.tookEffect += 1;
     });
     return m;
-  }, [scopedPolicies, agentLookupMaps]);
+  }, [agentScopedPolicies, agentLookupMaps]);
   const inactivePolicyCount = useMemo(() => filteredMembershipLatest.filter((r) => statusBucket(r.status) === "inactive").length, [filteredMembershipLatest]);
 
   // Period badges shown in the corner of each card, so nothing is left to
@@ -1997,12 +2028,14 @@ export default function App() {
   const asOfTodayLabel = (dateFrom && dateTo) ? `Eff. ${fmtMonthDay(dateFrom)}–${fmtMonthDay(dateTo)}` : "As of today";
   const allTimeLabel = "All time";
   const membershipPeriodLabel = useMemo(() => {
-    if (membershipScope === "all") return "All time";
-    if (dateFrom && dateTo) return `Eff. ${fmtMonthDay(dateFrom)}–${fmtMonthDay(dateTo)}`;
-    if (dateFrom === ytdStart) return "Eff. YTD";
-    if (dateFrom) return `Eff. since ${fmtMonthDay(dateFrom)}`;
-    return "All time";
-  }, [membershipScope, dateFrom, dateTo, ytdStart]);
+    const cur = new Date().getFullYear();
+    if (memPreset === "all") return "All time";
+    if (memPreset === "year") return memYear === cur ? "Eff. YTD" : "Eff. " + memYear;
+    if (memPreset === "aep") return "AEP · Jan 1, " + memYear;
+    if (memPreset === "oep") return "OEP · Feb/Mar/Apr 1, " + memYear;
+    if (memPreset === "custom") return (memFrom || memTo) ? `Eff. ${memFrom ? fmtMonthDay(memFrom) : "…"}–${memTo ? fmtMonthDay(memTo) : "…"}` : "All time";
+    return "Eff. " + memPreset.toUpperCase() + " " + memYear;
+  }, [memPreset, memYear, memFrom, memTo]);
   const membershipDrillDownData = useMemo(() => {
     if (!membershipDrillDown) return null;
     const dd = membershipDrillDown;
@@ -2015,11 +2048,11 @@ export default function App() {
       return { title: `${dd.agentName} — currently enrolled`, rows: withOutcome(rows) };
     }
     if (dd.type === "agentStatus") {
-      const rows = scopedPolicies.filter((r) => r.agent && resolveAgentName(r.agent, "", "", "") === dd.agentName && matchStatus(r, dd.status));
+      const rows = agentScopedPolicies.filter((r) => r.agent && resolveAgentName(r.agent, "", "", "") === dd.agentName && matchStatus(r, dd.status));
       return { title: `${dd.agentName} — ${dd.status === "all" ? "all entries" : dd.status} — ${membershipPeriodLabel}`, rows: withOutcome(rows) };
     }
     return null;
-  }, [membershipDrillDown, activeMembersList, membershipPolicies, scopedPolicies, membershipPeriodLabel, policiesByToken]);
+  }, [membershipDrillDown, activeMembersList, membershipPolicies, agentScopedPolicies, membershipPeriodLabel, policiesByToken]);
   const drillDownCarrierOptions = useMemo(() => {
     if (!membershipDrillDownData) return [];
     return [...new Set(membershipDrillDownData.rows.map((r) => r.carrier))].sort();
@@ -2055,11 +2088,12 @@ export default function App() {
   const [selectedAgent, setSelectedAgent] = useState(null);
   const [agentListExpanded, setAgentListExpanded] = useState(false);
   const [agentListPage, setAgentListPage] = useState(0);
+  const statusColsShown = showAgentStatusCols ? MEMBER_STATUSES.filter((x) => x !== "Rapid Disenrollment") : [];
   const agentSummary = useMemo(() => {
     return groupBy(records, (r) => resolveAgentName(r.agent, "", "", ""))
       .map((a) => {
-        const st = agentMembershipStats[a.key] || { entries: 0, enrolled: 0, rapid: 0 };
-        return { ...a, activeMembers: st.enrolled, rapid: st.rapid, entries: st.entries, rapidRate: st.entries ? (st.rapid / st.entries) * 100 : null };
+        const st = agentMembershipStats[a.key] || { entries: 0, enrolled: 0, rapid: 0, counts: {} };
+        return { ...a, statusCounts: st.counts, activeMembers: st.enrolled, rapid: st.rapid, entries: st.entries, rapidRate: st.entries ? (st.rapid / st.entries) * 100 : null };
       })
       .filter((a) => a.key.toLowerCase().includes(agentSearch.toLowerCase()))
       .sort((a, b) => b.revenue - a.revenue);
@@ -3465,13 +3499,8 @@ export default function App() {
                 </div>
 
                 <div className="pt-stat-section">
-                  <div className="pt-row-between" style={{ alignItems: "center", marginBottom: 6 }}>
-                    <div className="pt-stat-section-label" style={{ marginBottom: 0 }}>Membership</div>
-                    <select value={membershipScope} onChange={(e) => setMembershipScope(e.target.value)} style={{ maxWidth: 280 }}>
-                      <option value="range">Effective dates in the dashboard range</option>
-                      <option value="all">All time</option>
-                    </select>
-                  </div>
+                  <div className="pt-stat-section-label">Membership</div>
+                  <MembershipPeriodBar preset={memPreset} setPreset={setMemPreset} year={memYear} setYear={setMemYear} years={memYears} from={memFrom} setFrom={setMemFrom} to={memTo} setTo={setMemTo} undated={undatedPolicyCount} />
                   <div className="pt-cards pt-cards-3">
                     <StatCard label="Total entries" value={membershipStats.total.toLocaleString()} tone="ink" period={membershipPeriodLabel} caption="Every status, one row per policy" onClick={() => openMembershipDrillDown({ type: "all" })} />
                     <StatCard label="Currently enrolled" value={totalActiveMembers.toLocaleString()} tone="ink" period={membershipPeriodLabel} caption="Active + Future Disenrollment, one per client and carrier" onClick={() => openMembershipDrillDown({ type: "total" })} />
@@ -3483,7 +3512,7 @@ export default function App() {
                     ))}
                     {membershipStats.other > 0 && <StatCard label="Other status" value={membershipStats.other.toLocaleString()} tone="ink" caption="Not one of the seven above" onClick={() => openMembershipDrillDown({ type: "status", status: "Other" })} />}
                   </div>
-                  <p className="pt-hint" style={{ marginTop: 6, marginBottom: 16 }}>From your production statements, separate from commission data. Uses the latest upload for each carrier and source, with one row per policy. The date range applies to each policy's effective date. Cancelled means the application never took effect; Term means it did and later ended. A Future Disenrollment only means leaving that policy. It is marked "moving" when the same client has another Active or Submitted policy starting on or after it; names are matched loosely (middle initials, a second last name, a one-letter spelling difference), and a close name under a different agent shows as "Possible move" for you to check. The rapid rate is rapid disenrollments divided by all entries, with the share of policies that actually took effect (Active, Future, Rapid and Term) shown beside it.</p>
+                  <p className="pt-hint" style={{ marginTop: 6, marginBottom: 16 }}>From your production statements, separate from commission data. Uses the latest upload for each carrier and source, with one row per policy. The period buttons above filter on each policy's effective date and are separate from the Paid From/To dates used for commissions. Cancelled means the application never took effect; Term means it did and later ended. A Future Disenrollment only means leaving that policy. It is marked "moving" when the same client has another Active or Submitted policy starting on or after it; names are matched loosely (middle initials, a second last name, a one-letter spelling difference), and a close name under a different agent shows as "Possible move" for you to check. The rapid rate is rapid disenrollments divided by all entries, with the share of policies that actually took effect (Active, Future, Rapid and Term) shown beside it.</p>
                 </div>
                 {unclassifiedCommissionCount > 0 && (
                   <p className="pt-hint" style={{ marginTop: -10, marginBottom: 16 }}>{unclassifiedCommissionCount} row(s) couldn't be classified as First Year or Renewal — usually means Commission Type and Effective Date weren't both mapped on that import. Their revenue still counts in Net Revenue, just not in the First Year/Renewal split.</p>
@@ -3825,9 +3854,13 @@ export default function App() {
             {records.length === 0 && membershipRecords.length === 0 ? <EmptyState onGo={() => setView("import")} /> : !selectedAgent ? (
               <>
               <div className="pt-card">
+                <MembershipPeriodBar preset={memPreset} setPreset={setMemPreset} year={memYear} setYear={setMemYear} years={memYears} from={memFrom} setFrom={setMemFrom} to={memTo} setTo={setMemTo} carriers={memCarriers} carrier={memCarrier} setCarrier={setMemCarrier} undated={undatedPolicyCount} />
+                <div style={{ marginBottom: 10 }}>
+                  <button className="pt-btn ghost small" onClick={() => setShowAgentStatusCols(!showAgentStatusCols)}>{showAgentStatusCols ? "Hide" : "Show"} every status column</button>
+                </div>
                 <input className="pt-search" placeholder="Search agents…" value={agentSearch} onChange={(e) => { setAgentSearch(e.target.value); setAgentListExpanded(false); setAgentListPage(0); }} />
                 <table className="pt-table">
-                  <thead><tr><th>Agent</th><th className="num">Commission rows</th><th className="num">Revenue</th><th className="num">Enrolled</th><th className="num">Rapid</th><th className="num">Rapid rate</th></tr></thead>
+                  <thead><tr><th>Agent</th><th className="num">Commission rows</th><th className="num">Revenue</th><th className="num">Enrolled</th><th className="num">Rapid</th><th className="num">Rapid rate</th>{statusColsShown.map((st) => <th key={st} className="num">{STATUS_SHORT[st]}</th>)}</tr></thead>
                   <tbody>
                     {(agentSearch.trim() ? agentSummary : agentSummary.slice(0, 5)).map((a) => (
                       <tr key={a.key} className="pt-clickable" onClick={() => setSelectedAgent(a.key)}>
@@ -3837,6 +3870,7 @@ export default function App() {
                         <td className="num">{a.activeMembers}</td>
                         <td className="num">{a.rapid}</td>
                         <td className="num">{fmtPct(a.rapidRate)}</td>
+                        {statusColsShown.map((st) => <td key={st} className="num">{(a.statusCounts && a.statusCounts[st]) || 0}</td>)}
                       </tr>
                     ))}
                   </tbody>
@@ -3856,6 +3890,7 @@ export default function App() {
                                 <td className="num">{a.activeMembers}</td>
                                 <td className="num">{a.rapid}</td>
                                 <td className="num">{fmtPct(a.rapidRate)}</td>
+                                {statusColsShown.map((st) => <td key={st} className="num">{(a.statusCounts && a.statusCounts[st]) || 0}</td>)}
                               </tr>
                             ))}
                           </tbody>
@@ -3869,7 +3904,7 @@ export default function App() {
                     )}
                   </div>
                 )}
-                <p className="pt-hint" style={{ marginTop: 10 }}>Enrolled, Rapid and Rapid rate come from your latest production uploads and only populate when the Agent column was mapped on import. Rapid rate is rapid disenrollments divided by all of that agent's entries, using the same effective-date range as the dashboard Membership section.</p>
+                <p className="pt-hint" style={{ marginTop: 10 }}>Enrolled, Rapid and Rapid rate come from your latest production uploads and only populate when the Agent column was mapped on import. Rapid rate is rapid disenrollments divided by all of that agent's entries, for the effective-date period and carrier selected above.</p>
               </div>
               <AgentsRoiCard
                 roi={roiData}
@@ -3927,7 +3962,7 @@ export default function App() {
                     </div>
                   )}
                 </div>
-                <AgentMembershipCard agentName={selectedAgent} st={agentMembershipStats[selectedAgent]} periodLabel={membershipPeriodLabel} onOpen={(status) => openMembershipDrillDown({ type: "agentStatus", agentName: selectedAgent, status })} />
+                <AgentMembershipCard agentName={selectedAgent} st={agentMembershipStats[selectedAgent]} periodLabel={membershipPeriodLabel + (memCarrier !== "All" ? " · " + memCarrier : "")} onOpen={(status) => openMembershipDrillDown({ type: "agentStatus", agentName: selectedAgent, status })} />
                 <AgentRoiSection agentName={selectedAgent} a={roiData.agents[selectedAgent]} graceMonths={roiGraceMonths} yr={roiData.yr} onGoManage={() => { setManageViewAll(false); setView("manage"); }} />
                 <div>
                   <div className="pt-mini-label">By carrier {agentSalesFilters.carrier && "(always shows all carriers — click to filter All sales below)"}</div>
@@ -6146,6 +6181,51 @@ function AgentMembershipCard({ agentName, st, periodLabel, onOpen }) {
           </table>
         </>
       )}
+    </div>
+  );
+}
+// ---- Effective-date period buttons for Membership (dashboard and Agents tab) ----
+function MembershipPeriodBar({ preset, setPreset, year, setYear, years, from, setFrom, to, setTo, carriers, carrier, setCarrier, undated }) {
+  const cur = new Date().getFullYear();
+  const btns = [["year", year === cur ? "YTD" : "Full year"], ["q1", "Q1"], ["q2", "Q2"], ["q3", "Q3"], ["q4", "Q4"], ["aep", "AEP"], ["oep", "OEP"], ["all", "All time"], ["custom", "Custom"]];
+  const hints = {
+    year: "Policies effective January 1 through December 31, " + year + ".",
+    q1: "Policies effective January 1 to March 31, " + year + ".",
+    q2: "Policies effective April 1 to June 30, " + year + ".",
+    q3: "Policies effective July 1 to September 30, " + year + ".",
+    q4: "Policies effective October 1 to December 31, " + year + ".",
+    aep: "AEP: policies effective January 1, " + year + ".",
+    oep: "OEP: policies effective February 1, March 1 and April 1, " + year + ".",
+    all: "Every policy in your latest uploads, whatever its effective date.",
+    custom: "Policies with an effective date in the range you pick.",
+  };
+  return (
+    <div style={{ marginBottom: 10 }}>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+        <span className="pt-hint">Effective date:</span>
+        {btns.map(([k, l]) => (
+          <button key={k} className={"pt-btn small " + (preset === k ? "primary" : "ghost")} onClick={() => setPreset(k)}>{l}</button>
+        ))}
+        {preset !== "all" && preset !== "custom" && (
+          <select value={year} onChange={(e) => setYear(Number(e.target.value))} style={{ maxWidth: 90 }}>
+            {years.map((y) => <option key={y} value={y}>{y}</option>)}
+          </select>
+        )}
+        {carriers && (
+          <select value={carrier} onChange={(e) => setCarrier(e.target.value)} style={{ maxWidth: 220 }}>
+            <option value="All">All carriers</option>
+            {carriers.map((c) => <option key={c} value={c}>{c}</option>)}
+          </select>
+        )}
+      </div>
+      {preset === "custom" && (
+        <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
+          <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+          <span className="pt-hint">to</span>
+          <input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+        </div>
+      )}
+      <p className="pt-hint" style={{ marginTop: 6 }}>{hints[preset]}{preset !== "all" && undated > 0 ? " " + undated.toLocaleString() + " entries have no effective date and only appear under All time." : ""}</p>
     </div>
   );
 }
