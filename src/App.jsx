@@ -2040,6 +2040,18 @@ export default function App() {
     return Object.values(m).sort((a, b) => b.total - a.total);
   }, [scopedPolicies]);
   const [showCarrierStatusAll, setShowCarrierStatusAll] = useState(false);
+  // Dashboard Membership: every status by carrier, for the period and the dashboard filters.
+  const [showDashCarriers, setShowDashCarriers] = useState(false);
+  const dashCarrierRows = useMemo(() => {
+    const m = {};
+    membershipPolicies.forEach((r) => {
+      const c = r.carrier || "Unknown";
+      const o = m[c] || (m[c] = { carrier: c, total: 0, counts: {} });
+      o.total += 1;
+      o.counts[r.status] = (o.counts[r.status] || 0) + 1;
+    });
+    return Object.values(m).map((o) => ({ ...o, enrolled: (o.counts["Active"] || 0) + (o.counts["Future Disenrollment"] || 0) })).sort((a, b) => b.enrolled - a.enrolled || b.total - a.total);
+  }, [membershipPolicies]);
   // Company tab: the effective-date period buttons applied to the money side too.
   // Commission rows whose policy effective date is in the period (and the chosen carrier).
   const companyEff = useMemo(() => {
@@ -3584,6 +3596,22 @@ export default function App() {
                     ))}
                     {membershipStats.other > 0 && <StatCard label="Other status" value={membershipStats.other.toLocaleString()} tone="ink" caption="Not one of the seven above" onClick={() => openMembershipDrillDown({ type: "status", status: "Other" })} />}
                   </div>
+                  <div style={{ margin: "16px 0 6px", fontWeight: 600 }}>Membership by carrier <span className="pt-hint">({dashCarrierRows.length}) · {membershipPeriodLabel}</span></div>
+                  <table className="pt-table">
+                    <thead><tr><th>Carrier</th><th className="num">Enrolled</th><th className="num">Entries</th>{MEMBER_STATUSES.map((st) => <th key={st} className="num">{STATUS_SHORT[st]}</th>)}</tr></thead>
+                    <tbody>
+                      {(showDashCarriers ? dashCarrierRows : dashCarrierRows.slice(0, 5)).map((c) => (
+                        <tr key={c.carrier}>
+                          <td><CarrierName carrier={c.carrier} /></td>
+                          <td className="num mono"><b>{c.enrolled.toLocaleString()}</b></td>
+                          <td className="num mono">{c.total.toLocaleString()}</td>
+                          {MEMBER_STATUSES.map((st) => { const n = c.counts[st] || 0; return <td key={st} className="num mono"><div>{n.toLocaleString()}</div><div className="pt-hint" style={{ fontSize: 11 }}>{c.total ? fmtPct((n / c.total) * 100) : "—"}</div></td>; })}
+                        </tr>
+                      ))}
+                      {dashCarrierRows.length === 0 && <tr><td colSpan={3 + MEMBER_STATUSES.length} className="pt-hint">No membership entries in this period.</td></tr>}
+                    </tbody>
+                  </table>
+                  {dashCarrierRows.length > 5 && <div style={{ marginTop: 10 }}><button className="pt-btn primary small" onClick={() => setShowDashCarriers(!showDashCarriers)}>{showDashCarriers ? "Show top 5" : "View all " + dashCarrierRows.length + " carriers"}</button></div>}
                   <p className="pt-hint" style={{ marginTop: 6, marginBottom: 16 }}>From your production statements, separate from commission data. Uses the latest upload for each carrier and source, with one row per policy. The period buttons above filter on each policy's effective date and are separate from the Paid From/To dates used for commissions. Cancelled means the application never took effect; Term means it did and later ended. A Future Disenrollment only means leaving that policy. It is marked "moving" when the same client has another Active or Submitted policy starting on or after it; names are matched loosely (middle initials, a second last name, a one-letter spelling difference), and a close name under a different agent shows as "Possible move" for you to check. The rapid rate is rapid disenrollments divided by all entries, with the share of policies that actually took effect (Active, Future, Rapid and Term) shown beside it.</p>
                 </div>
                 {unclassifiedCommissionCount > 0 && (
