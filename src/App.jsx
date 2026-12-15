@@ -2052,6 +2052,7 @@ export default function App() {
     const carrierRows = carrierStatusRows.map((c) => ({ ...c, revenue: revByCarrier[c.carrier] || 0 }));
     return { net, chargebacks, rowCount: sel.length, carrierRows };
   }, [records, finEffTest, memCarrier, carrierStatusRows]);
+  const [selectedAgent, setSelectedAgent] = useState(null);
   // Selected agent: the same status ratios, split by carrier, for the chosen period.
   const selectedAgentCarrierRows = useMemo(() => {
     if (!selectedAgent) return [];
@@ -2140,7 +2141,6 @@ export default function App() {
 
   // ---------- AGENTS / CARRIERS ----------
   const [agentSearch, setAgentSearch] = useState("");
-  const [selectedAgent, setSelectedAgent] = useState(null);
   const [agentListExpanded, setAgentListExpanded] = useState(false);
   const [agentListPage, setAgentListPage] = useState(0);
   const statusColsShown = showAgentStatusCols ? MEMBER_STATUSES.filter((x) => x !== "Rapid Disenrollment") : [];
