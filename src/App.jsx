@@ -3584,7 +3584,7 @@ export default function App() {
 
                 <div className="pt-stat-section">
                   <div className="pt-stat-section-label">Membership</div>
-                  <MembershipPeriodBar preset={memPreset} setPreset={setMemPreset} year={memYear} setYear={setMemYear} years={memYears} from={memFrom} setFrom={setMemFrom} to={memTo} setTo={setMemTo} undated={undatedPolicyCount} />
+                  <MembershipPeriodBar preset={memPreset} setPreset={setMemPreset} year={memYear} setYear={setMemYear} years={memYears} from={memFrom} setFrom={setMemFrom} to={memTo} setTo={setMemTo} carriers={carriersList} carrier={filterCarrier} setCarrier={setFilterCarrier} undated={undatedPolicyCount} />
                   <div className="pt-cards pt-cards-3">
                     <StatCard label="Total entries" value={membershipStats.total.toLocaleString()} tone="ink" period={membershipPeriodLabel} caption="Every status, one row per policy" onClick={() => openMembershipDrillDown({ type: "all" })} />
                     <StatCard label="Currently enrolled" value={totalActiveMembers.toLocaleString()} tone="ink" period={membershipPeriodLabel} caption="Active + Future Disenrollment, one per client and carrier" onClick={() => openMembershipDrillDown({ type: "total" })} />
