@@ -3732,6 +3732,34 @@ export default function App() {
                       <label>Source (optional — only needed if this carrier has more than one independent feed)</label>
                       <p className="pt-hint" style={{ marginBottom: 8 }}>Leave blank for a normal single-source carrier. If a carrier gets data from two separate places that shouldn't overwrite each other — like Humana from both a current upline and an old one — give each one its own consistent label (e.g. "Carepoint" and "Commission"). Each source tracks its own latest upload independently, and all of them get added together for the carrier's total.</p>
                       <input value={sourceLabel} onChange={(e) => setSourceLabel(e.target.value)} placeholder="e.g. Carepoint" style={{ maxWidth: 260 }} />
+                      {(() => {
+                        // Existing sources for this carrier, so you never have to remember the exact label.
+                        const carrierKey = carrierMode === "column" ? "" : normalizeNameKey(makeCarrierResolver(carriersList)(carrierInput));
+                        const bySource = {};
+                        batches.filter((b) => b.batchType === "membership" && (!carrierKey || normalizeNameKey(b.carrier) === carrierKey)).forEach((b) => {
+                          const k = normalizeNameKey(b.sourceLabel || "");
+                          if (!bySource[k] || new Date(b.uploadedAt) > new Date(bySource[k].uploadedAt)) bySource[k] = b;
+                        });
+                        const sources = Object.values(bySource);
+                        const typedKey = normalizeNameKey(sourceLabel || "");
+                        const match = bySource[typedKey];
+                        if (!sources.length) return <p className="pt-hint" style={{ marginTop: 8 }}>No membership uploads for this carrier yet, so this will be the first one.</p>;
+                        return (
+                          <>
+                            <div style={{ marginTop: 8, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                              <span className="pt-hint">Used before for this carrier (click to reuse):</span>
+                              {sources.map((b) => (
+                                <button key={b.id} type="button" className="pt-btn ghost small" onClick={() => setSourceLabel(b.sourceLabel || "")}>{b.sourceLabel || "(no label)"}</button>
+                              ))}
+                            </div>
+                            {match ? (
+                              <p className="pt-hint" style={{ marginTop: 8 }}>This will <strong>replace</strong> your last upload from this source: {match.fileName}, imported {new Date(match.uploadedAt).toLocaleDateString()}, {match.rowCount} rows.</p>
+                            ) : (
+                              <p className="pt-hint" style={{ marginTop: 8 }}>This label is <strong>new</strong>, so it will be <strong>added alongside</strong> the sources above instead of replacing them.</p>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
                     <div className="pt-mapping-grid">
                       {MEMBER_MAPPING_FIELDS.map((f) => (
@@ -4644,7 +4672,7 @@ export default function App() {
                         <React.Fragment key={b.id}>
                           <tr className="pt-clickable" onClick={() => toggleBatchDetail(b)}>
                             <td style={{ width: 20, color: "var(--muted)" }}>{expandedBatchId === b.id ? "▾" : "▸"}</td>
-                            <td><span className="pt-alias-type">{b.batchType === "membership" ? "Membership" : b.batchType === "payable_rule" ? "Payable rule" : b.batchType === "payable_correction" ? "One-time correction" : "Commission"}</span></td>
+                            <td><span className="pt-alias-type">{b.batchType === "membership" ? "Membership" + (b.sourceLabel ? " · " + b.sourceLabel : "") : b.batchType === "payable_rule" ? "Payable rule" : b.batchType === "payable_correction" ? "One-time correction" : "Commission"}</span></td>
                             <td><CarrierName carrier={b.carrier} /></td>
                             <td>{b.fileName}</td>
                             <td>{new Date(b.uploadedAt).toLocaleString()}</td>
