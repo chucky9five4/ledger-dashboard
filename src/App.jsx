@@ -1904,7 +1904,7 @@ export default function App() {
   const [memFrom, setMemFrom] = useState("");
   const [memTo, setMemTo] = useState("");
   const [memCarrier, setMemCarrier] = useState("All");
-  const [showAgentStatusCols, setShowAgentStatusCols] = useState(false);
+  const [showAgentStatusCols, setShowAgentStatusCols] = useState(true);
   const allCurrentPolicies = useMemo(() => {
     const upl = (r) => { const b = batchById[r.uploadBatchId]; return b ? new Date(b.uploadedAt).getTime() : 0; };
     const rows = membershipRecords.filter((r) => {
@@ -2011,6 +2011,26 @@ export default function App() {
     });
     return m;
   }, [agentScopedPolicies, agentLookupMaps]);
+  // Agents tab: status ratios for the chosen period + carrier (share of that book),
+  // and the same ratios for every carrier side by side.
+  const agentBookStats = useMemo(() => {
+    const counts = {};
+    MEMBER_STATUSES.forEach((st) => { counts[st] = 0; });
+    agentScopedPolicies.forEach((r) => { if (counts[r.status] !== undefined) counts[r.status] += 1; });
+    const total = agentScopedPolicies.length;
+    return { counts, total, rapid: counts["Rapid Disenrollment"], tookEffect: counts["Active"] + counts["Future Disenrollment"] + counts["Rapid Disenrollment"] + counts["Term"] };
+  }, [agentScopedPolicies]);
+  const carrierStatusRows = useMemo(() => {
+    const m = {};
+    scopedPolicies.forEach((r) => {
+      const c = r.carrier || "Unknown";
+      const o = m[c] || (m[c] = { carrier: c, total: 0, counts: {} });
+      o.total += 1;
+      o.counts[r.status] = (o.counts[r.status] || 0) + 1;
+    });
+    return Object.values(m).sort((a, b) => b.total - a.total);
+  }, [scopedPolicies]);
+  const [showCarrierStatusAll, setShowCarrierStatusAll] = useState(false);
   const inactivePolicyCount = useMemo(() => filteredMembershipLatest.filter((r) => statusBucket(r.status) === "inactive").length, [filteredMembershipLatest]);
 
   // Period badges shown in the corner of each card, so nothing is left to
@@ -3855,8 +3875,33 @@ export default function App() {
               <>
               <div className="pt-card">
                 <MembershipPeriodBar preset={memPreset} setPreset={setMemPreset} year={memYear} setYear={setMemYear} years={memYears} from={memFrom} setFrom={setMemFrom} to={memTo} setTo={setMemTo} carriers={memCarriers} carrier={memCarrier} setCarrier={setMemCarrier} undated={undatedPolicyCount} />
+                <div className="pt-stat-section-label" style={{ marginTop: 6 }}>Status ratios · {membershipPeriodLabel}{memCarrier !== "All" ? " · " + memCarrier : " · all carriers"}</div>
+                <div className="pt-cards pt-cards-4" style={{ marginBottom: 10 }}>
+                  <StatCard label="Total entries" value={agentBookStats.total.toLocaleString()} tone="ink" caption="Entire book for this period and carrier" />
+                  {MEMBER_STATUSES.map((st) => (
+                    <StatCard key={st} label={st} value={fmtPct(agentBookStats.total ? (agentBookStats.counts[st] / agentBookStats.total) * 100 : null)} tone="ink" caption={agentBookStats.counts[st].toLocaleString() + " of " + agentBookStats.total.toLocaleString() + " entries"} />
+                  ))}
+                </div>
+                <div style={{ margin: "14px 0 6px", fontWeight: 600 }}>Ratios by carrier <span className="pt-hint">({carrierStatusRows.length}) · click a carrier to filter</span></div>
+                <table className="pt-table" style={{ marginBottom: 10 }}>
+                  <thead><tr><th>Carrier</th><th className="num">Entries</th>{MEMBER_STATUSES.map((st) => <th key={st} className="num">{STATUS_SHORT[st]}</th>)}</tr></thead>
+                  <tbody>
+                    {(showCarrierStatusAll ? carrierStatusRows : carrierStatusRows.slice(0, 5)).map((c) => (
+                      <tr key={c.carrier} className="pt-clickable" onClick={() => setMemCarrier(memCarrier === c.carrier ? "All" : c.carrier)} style={memCarrier === c.carrier ? { background: "var(--surface-2, rgba(206,51,52,0.08))" } : undefined}>
+                        <td><CarrierName carrier={c.carrier} /></td>
+                        <td className="num mono">{c.total.toLocaleString()}</td>
+                        {MEMBER_STATUSES.map((st) => <td key={st} className="num mono" title={(c.counts[st] || 0).toLocaleString() + " entries"}>{c.total ? fmtPct(((c.counts[st] || 0) / c.total) * 100) : "—"}</td>)}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {carrierStatusRows.length > 5 && (
+                  <div style={{ marginBottom: 12 }}>
+                    <button className="pt-btn primary small" onClick={() => setShowCarrierStatusAll(!showCarrierStatusAll)}>{showCarrierStatusAll ? "Show top 5" : "View all " + carrierStatusRows.length + " carriers"}</button>
+                  </div>
+                )}
                 <div style={{ marginBottom: 10 }}>
-                  <button className="pt-btn ghost small" onClick={() => setShowAgentStatusCols(!showAgentStatusCols)}>{showAgentStatusCols ? "Hide" : "Show"} every status column</button>
+                  <button className="pt-btn ghost small" onClick={() => setShowAgentStatusCols(!showAgentStatusCols)}>{showAgentStatusCols ? "Hide" : "Show"} status columns in the agent list</button>
                 </div>
                 <input className="pt-search" placeholder="Search agents…" value={agentSearch} onChange={(e) => { setAgentSearch(e.target.value); setAgentListExpanded(false); setAgentListPage(0); }} />
                 <table className="pt-table">
@@ -3870,7 +3915,7 @@ export default function App() {
                         <td className="num">{a.activeMembers}</td>
                         <td className="num">{a.rapid}</td>
                         <td className="num">{fmtPct(a.rapidRate)}</td>
-                        {statusColsShown.map((st) => <td key={st} className="num">{(a.statusCounts && a.statusCounts[st]) || 0}</td>)}
+                        {statusColsShown.map((st) => { const n = (a.statusCounts && a.statusCounts[st]) || 0; return <td key={st} className="num" title={n + " entries"}>{a.entries ? fmtPct((n / a.entries) * 100) : "—"}</td>; })}
                       </tr>
                     ))}
                   </tbody>
@@ -3890,7 +3935,7 @@ export default function App() {
                                 <td className="num">{a.activeMembers}</td>
                                 <td className="num">{a.rapid}</td>
                                 <td className="num">{fmtPct(a.rapidRate)}</td>
-                                {statusColsShown.map((st) => <td key={st} className="num">{(a.statusCounts && a.statusCounts[st]) || 0}</td>)}
+                                {statusColsShown.map((st) => { const n = (a.statusCounts && a.statusCounts[st]) || 0; return <td key={st} className="num" title={n + " entries"}>{a.entries ? fmtPct((n / a.entries) * 100) : "—"}</td>; })}
                               </tr>
                             ))}
                           </tbody>
