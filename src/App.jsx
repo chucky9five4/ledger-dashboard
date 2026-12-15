@@ -242,6 +242,29 @@ function normalizeStatus(raw) {
   if (s.includes("active")) return "Active";
   return String(raw).trim();
 }
+// Two spellings of a name are "close" when they are equal or one letter apart (long names only).
+function tokenClose(a, b) {
+  if (a === b) return true;
+  if (a.length < 6 || b.length < 6 || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  if (a.length === b.length) return a.slice(i + 1) === b.slice(i + 1);
+  const long = a.length > b.length ? a : b;
+  const short = a.length > b.length ? b : a;
+  return long.slice(i + 1) === short.slice(i);
+}
+// Same person written slightly differently: middle initials are ignored by normalizeClientKey,
+// and a name with an extra middle or second last name still matches the shorter one, as long
+// as every word of the shorter name (at least two) is found in the longer one.
+function similarClientNames(nameA, nameB) {
+  const ta = normalizeClientKey(nameA).split(" ").filter(Boolean);
+  const tb = normalizeClientKey(nameB).split(" ").filter(Boolean);
+  if (!ta.length || !tb.length) return false;
+  const small = ta.length <= tb.length ? ta : tb;
+  const big = ta.length <= tb.length ? tb : ta;
+  if (small.length < 2) return false;
+  return small.every((t) => big.some((u) => tokenClose(t, u)));
+}
 const MEMBER_STATUSES = ["Active", "Application Submitted", "Future Disenrollment", "Rapid Disenrollment", "Term", "Cancelled", "No status"];
 // Same recognition as normalizeStatus, except a blank value is kept as its own "No status"
 // entry instead of being treated as Active.
@@ -1884,31 +1907,54 @@ export default function App() {
     (filterCarrier === "All" || r.carrier === filterCarrier) &&
     (filterAgent === "All" || (r.agent && normalizeClientKey(r.agent) === normalizeClientKey(filterAgent)))
   ), [scopedPolicies, filterCarrier, filterAgent]);
-  const policiesByClient = useMemo(() => {
+  const policiesByToken = useMemo(() => {
     const m = {};
-    allCurrentPolicies.forEach((r) => { const k = normalizeClientKey(r.clientName); (m[k] || (m[k] = [])).push(r); });
+    allCurrentPolicies.forEach((r) => {
+      normalizeClientKey(r.clientName).split(" ").filter(Boolean).forEach((t) => { (m[t] || (m[t] = [])).push(r); });
+    });
     return m;
   }, [allCurrentPolicies]);
-  // A future disenrollment only means the member is leaving THAT policy. If the same client
-  // has another Active or newly submitted policy starting on or after it, they are moving.
+  // A future disenrollment only means the member is leaving THAT policy. We look for the same
+  // client with another Active or newly submitted policy starting on or after it. Names are
+  // matched loosely (middle initials, an extra last name, a one-letter spelling difference).
+  // A close name under the same agent counts as moving; a close name under a different agent
+  // is flagged "Possible move" so you can check it.
   function futureOutcome(r) {
-    const others = policiesByClient[normalizeClientKey(r.clientName)] || [];
-    const moving = others.some((o) => o !== r && (o.carrier !== r.carrier || o.effectiveDate !== r.effectiveDate) && (o.status === "Active" || o.status === "Application Submitted") && (o.effectiveDate || "") >= (r.effectiveDate || ""));
-    return moving ? "Moving to another plan" : "Leaving the book";
+    const myKey = normalizeClientKey(r.clientName);
+    const myAgent = r.agent ? resolveAgentName(r.agent, "", "", "") : "";
+    const seen = new Set();
+    let best = null;
+    myKey.split(" ").filter(Boolean).forEach((t) => {
+      (policiesByToken[t] || []).forEach((o) => {
+        if (o === r || seen.has(o)) return;
+        seen.add(o);
+        if (o.status !== "Active" && o.status !== "Application Submitted") return;
+        if (o.carrier === r.carrier && o.effectiveDate === r.effectiveDate) return;
+        if ((o.effectiveDate || "") < (r.effectiveDate || "")) return;
+        const exact = normalizeClientKey(o.clientName) === myKey;
+        if (!exact && !similarClientNames(o.clientName, r.clientName)) return;
+        const sameAgent = !!myAgent && !!o.agent && resolveAgentName(o.agent, "", "", "") === myAgent;
+        const level = exact || sameAgent ? 2 : 1;
+        if (!best || level > best.level) best = { level, o, exact };
+      });
+    });
+    if (!best) return { label: "Leaving the book", note: "" };
+    const note = (best.exact ? "" : "Name matched: " + best.o.clientName + " · ") + best.o.carrier + " (" + best.o.status + ")";
+    return { label: best.level === 2 ? "Moving to another plan" : "Possible move (check name)", note };
   }
-  const withOutcome = (rows) => rows.map((r) => (r.status === "Future Disenrollment" ? { ...r, outcome: futureOutcome(r) } : r));
+  const withOutcome = (rows) => rows.map((r) => { if (r.status !== "Future Disenrollment") return r; const fo = futureOutcome(r); return { ...r, outcome: fo.label, outcomeNote: fo.note }; });
   const membershipStats = useMemo(() => {
     const counts = {};
     MEMBER_STATUSES.forEach((st) => { counts[st] = 0; });
-    let other = 0, moving = 0, leaving = 0;
+    let other = 0, moving = 0, possible = 0, leaving = 0;
     membershipPolicies.forEach((r) => {
       if (counts[r.status] !== undefined) counts[r.status] += 1; else other += 1;
-      if (r.status === "Future Disenrollment") { if (futureOutcome(r) === "Moving to another plan") moving += 1; else leaving += 1; }
+      if (r.status === "Future Disenrollment") { const lbl = futureOutcome(r).label; if (lbl === "Moving to another plan") moving += 1; else if (lbl.startsWith("Possible")) possible += 1; else leaving += 1; }
     });
     const total = membershipPolicies.length;
     const tookEffect = counts["Active"] + counts["Future Disenrollment"] + counts["Rapid Disenrollment"] + counts["Term"];
-    return { counts, other, total, tookEffect, moving, leaving, enrolled: counts["Active"] + counts["Future Disenrollment"], rapid: counts["Rapid Disenrollment"] };
-  }, [membershipPolicies, policiesByClient]);
+    return { counts, other, total, tookEffect, moving, possible, leaving, enrolled: counts["Active"] + counts["Future Disenrollment"], rapid: counts["Rapid Disenrollment"] };
+  }, [membershipPolicies, policiesByToken]);
   // Currently enrolled = Active + Future Disenrollment, one row per client and carrier.
   const activeMembersList = useMemo(() => {
     const seen = new Set();
@@ -1973,7 +2019,7 @@ export default function App() {
       return { title: `${dd.agentName} — ${dd.status === "all" ? "all entries" : dd.status} — ${membershipPeriodLabel}`, rows: withOutcome(rows) };
     }
     return null;
-  }, [membershipDrillDown, activeMembersList, membershipPolicies, scopedPolicies, membershipPeriodLabel, policiesByClient]);
+  }, [membershipDrillDown, activeMembersList, membershipPolicies, scopedPolicies, membershipPeriodLabel, policiesByToken]);
   const drillDownCarrierOptions = useMemo(() => {
     if (!membershipDrillDownData) return [];
     return [...new Set(membershipDrillDownData.rows.map((r) => r.carrier))].sort();
@@ -3433,11 +3479,11 @@ export default function App() {
                   </div>
                   <div className="pt-cards pt-cards-4" style={{ marginTop: 10 }}>
                     {MEMBER_STATUSES.map((st) => (
-                      <StatCard key={st} label={st} value={membershipStats.counts[st].toLocaleString()} tone="ink" caption={(membershipStats.total ? fmtPct((membershipStats.counts[st] / membershipStats.total) * 100) + " of entries" : "") + (st === "Future Disenrollment" && membershipStats.counts[st] ? " · " + membershipStats.moving + " moving to another plan, " + membershipStats.leaving + " leaving the book" : "")} onClick={() => openMembershipDrillDown({ type: "status", status: st })} />
+                      <StatCard key={st} label={st} value={membershipStats.counts[st].toLocaleString()} tone="ink" caption={(membershipStats.total ? fmtPct((membershipStats.counts[st] / membershipStats.total) * 100) + " of entries" : "") + (st === "Future Disenrollment" && membershipStats.counts[st] ? " · " + membershipStats.moving + " moving, " + membershipStats.possible + " possible (check name), " + membershipStats.leaving + " leaving" : "")} onClick={() => openMembershipDrillDown({ type: "status", status: st })} />
                     ))}
                     {membershipStats.other > 0 && <StatCard label="Other status" value={membershipStats.other.toLocaleString()} tone="ink" caption="Not one of the seven above" onClick={() => openMembershipDrillDown({ type: "status", status: "Other" })} />}
                   </div>
-                  <p className="pt-hint" style={{ marginTop: 6, marginBottom: 16 }}>From your production statements, separate from commission data. Uses the latest upload for each carrier and source, with one row per policy. The date range applies to each policy's effective date. Cancelled means the application never took effect; Term means it did and later ended. A Future Disenrollment only means leaving that policy: it is marked "moving" when the same client has another Active or Submitted policy starting on or after it. The rapid rate is rapid disenrollments divided by all entries, with the share of policies that actually took effect (Active, Future, Rapid and Term) shown beside it.</p>
+                  <p className="pt-hint" style={{ marginTop: 6, marginBottom: 16 }}>From your production statements, separate from commission data. Uses the latest upload for each carrier and source, with one row per policy. The date range applies to each policy's effective date. Cancelled means the application never took effect; Term means it did and later ended. A Future Disenrollment only means leaving that policy. It is marked "moving" when the same client has another Active or Submitted policy starting on or after it; names are matched loosely (middle initials, a second last name, a one-letter spelling difference), and a close name under a different agent shows as "Possible move" for you to check. The rapid rate is rapid disenrollments divided by all entries, with the share of policies that actually took effect (Active, Future, Rapid and Term) shown beside it.</p>
                 </div>
                 {unclassifiedCommissionCount > 0 && (
                   <p className="pt-hint" style={{ marginTop: -10, marginBottom: 16 }}>{unclassifiedCommissionCount} row(s) couldn't be classified as First Year or Renewal — usually means Commission Type and Effective Date weren't both mapped on that import. Their revenue still counts in Net Revenue, just not in the First Year/Renewal split.</p>
@@ -3531,7 +3577,7 @@ export default function App() {
                         <td>{fmtDate(r.effectiveDate)}</td>
                         <td>{r.termDate ? fmtDate(r.termDate) : "—"}</td>
                         <td><StatusBadge status={r.status} /></td>
-                        {filteredDrillDownRows.some((x) => x.outcome) && <td>{r.outcome || "—"}</td>}
+                        {filteredDrillDownRows.some((x) => x.outcome) && <td>{r.outcome || "—"}{r.outcomeNote && <div className="pt-hint">{r.outcomeNote}</div>}</td>}
                       </tr>
                     ))}
                   </tbody>
