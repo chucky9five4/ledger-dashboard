@@ -6655,6 +6655,16 @@ const CSS = `
 .pt-sidebar {
   width: 220px;
   flex-shrink: 0;
+  /* Stay put while the page scrolls: pinned to the top, full screen height,
+     and the menu scrolls inside itself if the screen is short. */
+  position: -webkit-sticky;
+  position: sticky;
+  top: 0;
+  align-self: flex-start;
+  height: 100vh;
+  height: 100dvh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   background: #243C80;
   color: #E7EAF2;
   display: flex;
@@ -6808,7 +6818,7 @@ const CSS = `
    charts scroll sideways inside their card instead of squeezing. */
 @media (max-width: 760px) {
   .pt-app { flex-direction: column; }
-  .pt-sidebar { width: 100%; flex-direction: column; padding: 10px 10px 8px; position: sticky; top: 0; z-index: 30; }
+  .pt-sidebar { width: 100%; flex-direction: column; padding: 10px 10px 8px; position: -webkit-sticky; position: sticky; top: 0; z-index: 30; height: auto; align-self: stretch; overflow-y: visible; }
   .pt-brand { flex-direction: row; justify-content: flex-start; gap: 10px; padding: 0 2px 8px; }
   .pt-brand-logo-wrap { padding: 5px 9px; }
   .pt-brand-logo { width: 64px; }
