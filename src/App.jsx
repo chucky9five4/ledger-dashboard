@@ -297,7 +297,7 @@ function statusBucket(status) {
 // ---- Sign-in (Supabase Auth). Owners can change data; viewers can only look. ----
 // The signed-in token replaces the shared key in every request. For a viewer the app
 // also refuses to send any change at all, and the database refuses it too (row-level security).
-const AUTH = { token: null, viewer: false, session: null, lastActive: 0, expired: false, onExpire: null };
+const AUTH = { token: null, viewer: false, session: null, lastActive: 0, expired: false, onExpire: null, onProgress: null };
 // Signed out automatically after this long with no clicks, taps, scrolling or typing.
 const IDLE_MINUTES = 20;
 const IDLE_MS = IDLE_MINUTES * 60 * 1000;
@@ -348,16 +348,27 @@ async function sbFetch(cfg, path, options = {}) {
   const ct = res.headers.get("content-type") || "";
   return ct.includes("application/json") ? res.json() : null;
 }
+// Reads every row of a table. The server hands out at most 1,000 rows per request, so a big
+// table needs many requests; they are sent several at a time (in order) instead of one by one.
+let LOADED_ROWS = 0;
 async function sbFetchAll(cfg, basePath, pageSize = 1000) {
+  const sep = basePath.includes("?") ? "&" : "?";
+  const WAVE = 6;
   let all = [];
   let offset = 0;
-  while (true) {
-    const sep = basePath.includes("?") ? "&" : "?";
-    const page = await sbFetch(cfg, `${basePath}${sep}limit=${pageSize}&offset=${offset}`);
-    if (!page || page.length === 0) break;
-    all = all.concat(page);
-    if (page.length < pageSize) break;
-    offset += pageSize;
+  let done = false;
+  while (!done) {
+    const offs = [];
+    for (let k = 0; k < WAVE; k++) offs.push(offset + k * pageSize);
+    const pages = await Promise.all(offs.map((o) => sbFetch(cfg, `${basePath}${sep}limit=${pageSize}&offset=${o}`)));
+    for (const page of pages) {
+      if (!page || page.length === 0) { done = true; break; }
+      all = all.concat(page);
+      LOADED_ROWS += page.length;
+      if (AUTH.onProgress) AUTH.onProgress(LOADED_ROWS);
+      if (page.length < pageSize) { done = true; break; }
+    }
+    offset += WAVE * pageSize;
   }
   return all;
 }
@@ -822,6 +833,7 @@ export default function App() {
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState("");
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [loadedRows, setLoadedRows] = useState(0);
   const [records, setRecords] = useState([]);
   const [batches, setBatches] = useState([]);
   const [carrierMappings, setCarrierMappings] = useState({});
@@ -862,11 +874,27 @@ export default function App() {
     try { const m = await storage.get("carrier-mappings", false); setCarrierMappings(m ? JSON.parse(m.value) : {}); } catch (e) { setCarrierMappings({}); }
   }
   async function loadFromCloud(cfg) {
-    const pol = await sbFetchAll(cfg, "policies?select=*&order=imported_at.desc");
+    // Start every download at the same time, then use each result in order below.
+    LOADED_ROWS = 0;
+    const early = (pr) => { pr.catch(() => {}); return pr; };
+    const dl = {
+      pol: early(sbFetchAll(cfg, "policies?select=*&order=imported_at.desc")),
+      bat: early(sbFetchAll(cfg, "upload_batches?select=*&order=uploaded_at.desc")),
+      maps: early(sbFetch(cfg, "carrier_mappings?select=*")),
+      dir: early(loadDirectory(cfg)),
+      mem: early(sbFetchAll(cfg, "membership_updates?select=*&order=imported_at.desc")),
+      rules: early(sbFetchAll(cfg, "agent_payable_rules?select=*&order=created_at.desc")),
+      comp: early(sbFetchAll(cfg, "agent_comp_rules?select=*&order=created_at.desc")),
+      ledger: early(sbFetchAll(cfg, "agent_payable_ledger?select=*&order=created_at.desc")),
+      over: early(sbFetchAll(cfg, "membership_agent_overrides?select=*&order=created_at.desc")),
+      ex: early(sbFetchAll(cfg, "roi_expenses?select=*&order=expense_date.desc")),
+      oi: early(sbFetchAll(cfg, "other_income?select=*&order=income_date.desc")),
+    };
+    const pol = await dl.pol;
     setRecords((pol || []).map(toCamelRow));
-    const bat = await sbFetchAll(cfg, "upload_batches?select=*&order=uploaded_at.desc");
+    const bat = await dl.bat;
     setBatches((bat || []).map(toCamelBatch));
-    const maps = await sbFetch(cfg, "carrier_mappings?select=*");
+    const maps = await dl.maps;
     const mObj = {};
     (maps || []).forEach((row) => {
       const m = row.mapping || {};
@@ -874,38 +902,43 @@ export default function App() {
       mObj[row.carrier] = { mapping: cleanMapping, carrierMode: __carrierMode || "fixed", carrierColumn: __carrierColumn || "" };
     });
     setCarrierMappings(mObj);
-    await loadDirectory(cfg);
+    await dl.dir;
     try {
-      const mem = await sbFetchAll(cfg, "membership_updates?select=*&order=imported_at.desc");
+      const mem = await dl.mem;
       setMembershipRecords((mem || []).map((r) => ({ carrier: r.carrier, clientName: r.client_name, status: r.status, agent: r.agent || "", planName: r.plan_name || "", pbp: r.pbp || "", effectiveDate: r.effective_date || "", termDate: r.term_date || "", statementMonth: r.statement_month || "", uploadBatchId: r.upload_batch_id || "", sourceLabel: r.source_label || "", importedAt: r.imported_at })));
     } catch (e) { setMembershipRecords([]); }
     try {
-      const rules = await sbFetchAll(cfg, "agent_payable_rules?select=*&order=created_at.desc");
+      const rules = await dl.rules;
       setPayableRules((rules || []).map((r) => ({ id: r.id, carrier: r.carrier, clientName: r.client_name, agentName: r.agent_name, amountPerTransaction: Number(r.amount_per_transaction), effectiveDate: r.effective_date || "", active: r.active !== false, bulkBatchId: r.bulk_batch_id || "", createdAt: r.created_at || "" })));
-      const compRules = await sbFetchAll(cfg, "agent_comp_rules?select=*&order=created_at.desc");
+      const compRules = await dl.comp;
       setAgentCompRules((compRules || []).map((r) => ({ id: r.id, carrier: r.carrier, agentName: r.agent_name, renewalAmount: Number(r.renewal_amount), firstYearAmountPerMonth: Number(r.first_year_amount_per_month), active: r.active !== false })));
-      const ledger = await sbFetchAll(cfg, "agent_payable_ledger?select=*&order=created_at.desc");
+      const ledger = await dl.ledger;
       setPayableLedger((ledger || []).map((r) => ({ id: r.id, ruleId: r.rule_id, batchId: r.batch_id || "", sourceType: r.source_type || "client_rule", carrier: r.carrier, clientName: r.client_name, agentName: r.agent_name, amount: Number(r.amount), policyId: r.policy_id, transactionDate: r.transaction_date || "", paid: r.paid, paidDate: r.paid_date, createdAt: r.created_at || "" })));
       setPayablesAvailable(true);
       setCompAvailable(true);
     } catch (e) { setPayablesAvailable(false); setCompAvailable(false); }
     try {
-      const overrides = await sbFetchAll(cfg, "membership_agent_overrides?select=*&order=created_at.desc");
+      const overrides = await dl.over;
       setMembershipOverrides((overrides || []).map((r) => ({ id: r.id, carrier: r.carrier, clientName: r.client_name, agentName: r.agent_name, effectiveDate: r.effective_date || "", active: r.active !== false, bulkBatchId: r.bulk_batch_id || "", createdAt: r.created_at || "" })));
       setMembershipOverridesAvailable(true);
     } catch (e) { setMembershipOverridesAvailable(false); }
     try {
-      const ex = await sbFetchAll(cfg, "roi_expenses?select=*&order=expense_date.desc");
+      const ex = await dl.ex;
       setExpenses((ex || []).map(mapExpenseRow));
       setExpensesAvailable(true);
     } catch (e) { setExpensesAvailable(false); }
     try {
-      const oi = await sbFetchAll(cfg, "other_income?select=*&order=income_date.desc");
+      const oi = await dl.oi;
       setOtherIncome((oi || []).map(mapOtherIncomeRow));
       setOtherIncomeAvailable(true);
     } catch (e) { setOtherIncomeAvailable(false); }
   }
 
+  useEffect(() => {
+    let last = 0;
+    AUTH.onProgress = (n) => { const t = Date.now(); if (t - last > 150) { last = t; setLoadedRows(n); } };
+    return () => { AUTH.onProgress = null; };
+  }, []);
   // Sign in: the signed-in account decides what you can do (owner or view-only).
   async function enterAsUser(cfg, sess) {
     AUTH.token = sess.access_token; AUTH.session = sess; AUTH.viewer = false;
@@ -2591,20 +2624,23 @@ export default function App() {
   const [carrierSearch, setCarrierSearch] = useState("");
   const [selectedCarrier, setSelectedCarrier] = useState(null);
   const carrierSummary = useMemo(() => {
+    // Follows the effective-date period buttons (YTD, Q1-Q4, AEP, OEP, All time, Custom).
     const commissionByCarrier = {};
-    groupBy(records, (r) => r.carrier).forEach((g) => { commissionByCarrier[g.key] = g; });
+    groupBy(records.filter((r) => finEffTest(r.effectiveDate)), (r) => r.carrier).forEach((g) => { commissionByCarrier[g.key] = g; });
+    const membersByCarrier = {};
+    scopedPolicies.forEach((r) => { (membersByCarrier[r.carrier] = membersByCarrier[r.carrier] || []).push(r); });
     return carriersList
       .map((c) => {
         const commission = commissionByCarrier[c] || { revenue: 0, count: 0 };
-        const members = Object.values(membershipLatestByPolicy).filter((r) => r.carrier === c);
+        const members = membersByCarrier[c] || [];
         const activeMembers = members.filter((r) => statusBucket(r.status) === "active").length;
         const inactiveMembers = members.filter((r) => statusBucket(r.status) === "inactive").length;
         return { key: c, revenue: commission.revenue, count: commission.count, activeMembers, inactiveMembers };
       })
       .filter((c) => c.key.toLowerCase().includes(carrierSearch.toLowerCase()))
       .sort((a, b) => b.revenue - a.revenue || b.activeMembers - a.activeMembers);
-  }, [records, membershipLatestByPolicy, carriersList, carrierSearch]);
-  const selectedCarrierRecords = useMemo(() => records.filter((r) => r.carrier === selectedCarrier), [records, selectedCarrier]);
+  }, [records, scopedPolicies, finEffTest, carriersList, carrierSearch]);
+  const selectedCarrierRecords = useMemo(() => records.filter((r) => r.carrier === selectedCarrier && finEffTest(r.effectiveDate)), [records, selectedCarrier, finEffTest]);
   const selectedCarrierByAgent = useMemo(() => groupBy(selectedCarrierRecords, (r) => resolveAgentName(r.agent, "", "", "")).sort((a, b) => b.revenue - a.revenue), [selectedCarrierRecords, agentLookupMaps]);
   const [carrierAgentsShowAll, setCarrierAgentsShowAll] = useState(false);
   const [carrierDetailAgent, setCarrierDetailAgent] = useState(null);
@@ -3624,7 +3660,7 @@ export default function App() {
 
 
   if (loading) {
-    return <div className="pt-app pt-loading"><style>{CSS}</style>Loading your data…</div>;
+    return <div className="pt-app pt-loading"><style>{CSS}</style>Loading your data…{loadedRows > 0 ? " " + loadedRows.toLocaleString() + " rows" : ""}</div>;
   }
 
   if (authGate) {
@@ -3646,7 +3682,7 @@ export default function App() {
             <input type="password" autoComplete="current-password" value={loginPass} onChange={(e) => setLoginPass(e.target.value)} />
           </div>
           {loginError && <p className="pt-error" style={{ textAlign: "left" }}>{loginError}</p>}
-          <button type="submit" className="pt-btn primary" style={{ width: "100%", justifyContent: "center", marginTop: 12 }} disabled={loginBusy || !loginEmail || !loginPass}>{loginBusy ? "Signing in…" : "Sign in"}</button>
+          <button type="submit" className="pt-btn primary" style={{ width: "100%", justifyContent: "center", marginTop: 12 }} disabled={loginBusy || !loginEmail || !loginPass}>{loginBusy ? (loadedRows > 0 ? "Loading your data… " + loadedRows.toLocaleString() + " rows" : "Signing in…") : "Sign in"}</button>
         </form>
       </div>
     );
@@ -4427,6 +4463,10 @@ export default function App() {
             <div className="pt-page-head"><div><h1>Carriers</h1><p>Production and membership by carrier, across every agent.</p></div></div>
             {records.length === 0 && membershipRecords.length === 0 ? <EmptyState onGo={() => setView("import")} /> : (
               <>
+              <div style={{ marginBottom: 12 }}>
+                <MembershipPeriodBar preset={memPreset} setPreset={setMemPreset} year={memYear} setYear={setMemYear} years={memYears} from={memFrom} setFrom={setMemFrom} to={memTo} setTo={setMemTo} undated={undatedPolicyCount} />
+                <p className="pt-hint" style={{ marginTop: -4 }}>Commission rows, revenue and members below are for policies whose effective date falls in {membershipPeriodLabel}. Pick All time to see everything.</p>
+              </div>
               <div className="pt-grid-list">
                 <div className="pt-card">
                   <input className="pt-search" placeholder="Search carriers…" value={carrierSearch} onChange={(e) => setCarrierSearch(e.target.value)} />
