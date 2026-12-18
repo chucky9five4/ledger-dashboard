@@ -2448,9 +2448,9 @@ export default function App() {
       m[ym] = (m[ym] || 0) + r.commissionAmount;
     });
     productionMonthly.months.forEach((m) => monthSet.add(m));
-    const months = [...monthSet].sort().slice(-24);
+    const months = periodMonths(memPreset, memYear, memFrom, memTo, monthSet);
     return { byAgent, months };
-  }, [records, agentLookupMaps, productionMonthly]);
+  }, [records, agentLookupMaps, productionMonthly, memPreset, memYear, memFrom, memTo]);
   const topAgentsForCharts = useMemo(() => {
     return groupBy(records, (r) => resolveAgentName(r.agent, "", "", ""))
       .sort((a, b) => b.revenue - a.revenue)
@@ -2485,9 +2485,9 @@ export default function App() {
       m[ym] = (m[ym] || 0) + r.commissionAmount;
     });
     productionMonthly.months.forEach((m) => monthSet.add(m));
-    const months = [...monthSet].sort().slice(-24);
+    const months = periodMonths(memPreset, memYear, memFrom, memTo, monthSet);
     return { byCarrier: revenueByCarrier, months };
-  }, [records, productionMonthly]);
+  }, [records, productionMonthly, memPreset, memYear, memFrom, memTo]);
   const topCarriersForCharts = useMemo(() => groupBy(records, (r) => r.carrier).sort((a, b) => b.revenue - a.revenue).slice(0, 5).map((g) => g.key), [records]);
   const carrierChartOptions = useMemo(() => [...new Set(records.map((r) => r.carrier).filter(Boolean))].sort((a, b) => a.localeCompare(b)).map((name) => ({ name, searchText: name.toLowerCase() })), [records]);
   // ---------- AGENT ROI + COMPANY (memo) ----------
@@ -4322,6 +4322,7 @@ export default function App() {
               {topAgentsForCharts.length > 0 && (
                 <>
                   <h3 style={{ margin: "24px 0 4px" }}>Monthly revenue &amp; production by agent</h3>
+                  <p className="pt-hint" style={{ marginBottom: 4 }}><b>Showing:</b> {membershipPeriodLabel}. Change it with the period buttons at the top of this tab.</p>
                   <p className="pt-hint" style={{ marginBottom: 12 }}>Red bars are revenue (payment date), navy bars are production (members by effective date). Top 5 agents by revenue to start. Type in a chart's "Change agent" field to switch that chart to any other agent.</p>
                   {[0, 1, 2, 3, 4].map((i) => {
                     const name = agentChartPicks[i] || topAgentsForCharts[i];
@@ -4542,6 +4543,7 @@ export default function App() {
               {topCarriersForCharts.length > 0 && (
                 <>
                   <h3 style={{ margin: "24px 0 4px" }}>Monthly revenue &amp; production by carrier</h3>
+                  <p className="pt-hint" style={{ marginBottom: 4 }}><b>Showing:</b> {membershipPeriodLabel}. Change it with the period buttons at the top of this tab.</p>
                   <p className="pt-hint" style={{ marginBottom: 12 }}>Red bars are revenue (payment date), navy bars are production (members by effective date). Top 5 carriers by revenue to start. Type in a chart's "Change carrier" field to switch that chart to any other carrier.</p>
                   {[0, 1, 2, 3, 4].map((i) => {
                     const name = carrierChartPicks[i] || topCarriersForCharts[i];
@@ -5927,6 +5929,39 @@ function useElementWidth() {
     return () => ro.disconnect();
   }, [el]);
   return [setEl, width];
+}
+// The months a chart should show for the period buttons (YTD, Q1-Q4, AEP, OEP, All time, Custom).
+function periodMonths(preset, year, from, to, dataMonths) {
+  const y = Number(year) || new Date().getFullYear();
+  const mm = (n) => y + "-" + String(n).padStart(2, "0");
+  const range = (a, b) => { const out = []; for (let n = a; n <= b; n++) out.push(mm(n)); return out; };
+  if (preset === "year") return range(1, 12);
+  if (preset === "q1") return range(1, 3);
+  if (preset === "q2") return range(4, 6);
+  if (preset === "q3") return range(7, 9);
+  if (preset === "q4") return range(10, 12);
+  if (preset === "aep") return range(1, 1);
+  if (preset === "oep") return range(2, 4);
+  const sorted = [...dataMonths].sort();
+  if (preset === "custom") {
+    const lo = from ? String(from).slice(0, 7) : sorted[0];
+    const hi = to ? String(to).slice(0, 7) : sorted[sorted.length - 1];
+    if (!lo || !hi) return sorted;
+    const out = [];
+    let [cy, cm] = lo.split("-").map(Number);
+    const [hy, hm] = hi.split("-").map(Number);
+    let guard = 0;
+    while ((cy < hy || (cy === hy && cm <= hm)) && guard++ < 240) { out.push(cy + "-" + String(cm).padStart(2, "0")); cm++; if (cm > 12) { cm = 1; cy++; } }
+    return out;
+  }
+  // All time: from the first month with data to the last, with no gaps
+  if (!sorted.length) return sorted;
+  const out = [];
+  let [cy, cm] = sorted[0].split("-").map(Number);
+  const [hy, hm] = sorted[sorted.length - 1].split("-").map(Number);
+  let guard = 0;
+  while ((cy < hy || (cy === hy && cm <= hm)) && guard++ < 600) { out.push(cy + "-" + String(cm).padStart(2, "0")); cm++; if (cm > 12) { cm = 1; cy++; } }
+  return out;
 }
 function monthAxisProps(width, count, perLabel = 38) {
   if (!width || !count) return { interval: 0 };
