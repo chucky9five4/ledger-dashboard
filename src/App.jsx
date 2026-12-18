@@ -297,7 +297,11 @@ function statusBucket(status) {
 // ---- Sign-in (Supabase Auth). Owners can change data; viewers can only look. ----
 // The signed-in token replaces the shared key in every request. For a viewer the app
 // also refuses to send any change at all, and the database refuses it too (row-level security).
-const AUTH = { token: null, viewer: false, session: null };
+const AUTH = { token: null, viewer: false, session: null, lastActive: 0 };
+// Signed out automatically after this long with no clicks, taps, scrolling or typing.
+const IDLE_MINUTES = 20;
+const IDLE_MS = IDLE_MINUTES * 60 * 1000;
+const IDLE_MESSAGE = "You were signed out after " + IDLE_MINUTES + " minutes without activity. Please sign in again.";
 function getEnvCfg() {
   try {
     const url = import.meta.env.VITE_SUPABASE_URL;
@@ -902,6 +906,8 @@ export default function App() {
   // Sign in: the signed-in account decides what you can do (owner or view-only).
   async function enterAsUser(cfg, sess) {
     AUTH.token = sess.access_token; AUTH.session = sess; AUTH.viewer = false;
+    AUTH.lastActive = Date.now();
+    try { await storage.set("pt-last-active", String(AUTH.lastActive), false); } catch (e) {}
     let role = null;
     try {
       const rows = await sbFetch(cfg, "app_roles?select=role");
@@ -939,9 +945,34 @@ export default function App() {
   }
   async function signOut() {
     try { await storage.delete("pt-session", false); } catch (e) {}
+    try { await storage.delete("pt-last-active", false); } catch (e) {}
     AUTH.token = null; AUTH.session = null; AUTH.viewer = false;
     window.location.reload();
   }
+  // Automatic sign-out after IDLE_MINUTES without activity (also checks when you come back to a sleeping tab).
+  useEffect(() => {
+    if (!session) return undefined;
+    AUTH.lastActive = Date.now();
+    let lastSaved = 0;
+    const bump = () => {
+      const n = Date.now();
+      AUTH.lastActive = n;
+      if (n - lastSaved > 15000) { lastSaved = n; try { window.localStorage.setItem("pt-last-active", String(n)); } catch (e) {} }
+    };
+    const evs = ["mousemove", "mousedown", "keydown", "touchstart", "scroll", "click", "wheel"];
+    evs.forEach((ev) => window.addEventListener(ev, bump, { passive: true }));
+    const id = setInterval(() => {
+      let stored = 0;
+      try { stored = Number(window.localStorage.getItem("pt-last-active")) || 0; } catch (e) {}
+      const last = Math.max(AUTH.lastActive || 0, stored);
+      if (Date.now() - last > IDLE_MS) {
+        try { window.localStorage.setItem("pt-idle-out", "1"); window.localStorage.removeItem("pt-session"); } catch (e) {}
+        AUTH.token = null; AUTH.session = null; AUTH.viewer = false;
+        window.location.reload();
+      }
+    }, 15000);
+    return () => { evs.forEach((ev) => window.removeEventListener(ev, bump)); clearInterval(id); };
+  }, [session && session.email]);
   // Keep the sign-in fresh while the page stays open.
   useEffect(() => {
     if (!session) return undefined;
@@ -962,6 +993,14 @@ export default function App() {
       const envCfg = getEnvCfg();
       if (envCfg) {
         let sess = null;
+        let idleOut = false;
+        try { const la = await storage.get("pt-last-active", false); if (la && Date.now() - Number(la.value) > IDLE_MS) idleOut = true; } catch (e) {}
+        try { const fl = await storage.get("pt-idle-out", false); if (fl) { idleOut = true; await storage.delete("pt-idle-out", false); } } catch (e) {}
+        if (idleOut) {
+          try { await storage.delete("pt-session", false); } catch (e) {}
+          setLoginError(IDLE_MESSAGE); setAuthGate(true); setLoading(false);
+          return;
+        }
         try { const sv = await storage.get("pt-session", false); if (sv) sess = JSON.parse(sv.value); } catch (e) {}
         if (sess && sess.refresh_token) {
           try {
@@ -3623,7 +3662,7 @@ export default function App() {
         </div>
         <nav className="pt-nav">
           {NAV.map((n) => (
-            <button key={n.key} className={"pt-nav-item" + (view === n.key ? " active" : "")} onClick={() => { if (n.key === "signout") { signOut(); return; } if (n.key === "manage") { setManageViewAll(false); } setView(n.key); }}>
+            <button key={n.key} className={"pt-nav-item" + (view === n.key ? " active" : "") + (n.key === "signout" ? " pt-signout" : "")} onClick={() => { if (n.key === "signout") { signOut(); return; } if (n.key === "manage") { setManageViewAll(false); } setView(n.key); }}>
               <n.icon size={17} strokeWidth={1.75} />
               <span>{n.label}</span>
               {n.key === "directory" && unmatchedAgentNames.length > 0 && <span className="pt-nav-badge">{unmatchedAgentNames.length}</span>}
@@ -6868,6 +6907,8 @@ const CSS = `
   font-size: 13.5px; text-align: left; cursor: pointer; transition: background 0.12s;
 }
 .pt-nav-item:hover { background: rgba(255,255,255,0.05); }
+.pt-nav-item.pt-signout { background: #CE3334; color: #FFFFFF; font-weight: 600; margin-top: 10px; border-left-color: transparent; justify-content: center; }
+.pt-nav-item.pt-signout:hover { background: #B22B2C; }
 .pt-nav-item.active { background: rgba(206,51,52,0.18); border-left-color: var(--gold); color: #fff; }
 .pt-nav-badge { margin-left: auto; background: var(--gold); color: #fff; font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 10px; }
 .pt-sidebar-footer { margin-top: auto; padding: 14px 10px 6px; border-top: 1px solid rgba(255,255,255,0.08); }
