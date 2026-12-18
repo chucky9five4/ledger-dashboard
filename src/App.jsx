@@ -7,7 +7,7 @@ import {
 import {
   LayoutDashboard, UploadCloud, Users, Building2, Search, Database,
   Trash2, Download, AlertTriangle, CheckCircle2, FileSpreadsheet, X,
-  Settings, Cloud, CloudOff, Contact, Link2, UserPlus, Layers, Sun, Moon, Briefcase
+  Settings, Cloud, CloudOff, Contact, Link2, UserPlus, Layers, Sun, Moon, Briefcase, Sparkles
 } from "lucide-react";
 
 // Local browser storage (used only as a fallback before Supabase is connected).
@@ -294,10 +294,46 @@ function statusBucket(status) {
   if (s === "term" || s === "rapid disenrollment") return "inactive";
   return "pending";
 }
+// ---- Sign-in (Supabase Auth). Owners can change data; viewers can only look. ----
+// The signed-in token replaces the shared key in every request. For a viewer the app
+// also refuses to send any change at all, and the database refuses it too (row-level security).
+const AUTH = { token: null, viewer: false, session: null };
+function getEnvCfg() {
+  try {
+    const url = import.meta.env.VITE_SUPABASE_URL;
+    const key = import.meta.env.VITE_SUPABASE_ANON_KEY;
+    if (url && key) return { url: String(url).trim(), key: String(key).trim() };
+  } catch (e) { /* not set */ }
+  return null;
+}
+function packSession(j, fallbackEmail) {
+  return { access_token: j.access_token, refresh_token: j.refresh_token, expires_at: Date.now() + (Number(j.expires_in) || 3600) * 1000, email: (j.user && j.user.email) || fallbackEmail || "" };
+}
+async function sbSignIn(cfg, email, password) {
+  const res = await fetch(cfg.url.replace(/\/$/, "") + "/auth/v1/token?grant_type=password", {
+    method: "POST", headers: { apikey: cfg.key, "Content-Type": "application/json" }, body: JSON.stringify({ email, password }),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(j.error_description || j.msg || "Sign-in failed. Check your email and password.");
+  return packSession(j, email);
+}
+async function sbRefreshSession(cfg, sess) {
+  const res = await fetch(cfg.url.replace(/\/$/, "") + "/auth/v1/token?grant_type=refresh_token", {
+    method: "POST", headers: { apikey: cfg.key, "Content-Type": "application/json" }, body: JSON.stringify({ refresh_token: sess.refresh_token }),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(j.error_description || j.msg || "Session expired");
+  return packSession(j, sess.email);
+}
+function viewOnlyGuard(method) {
+  const m = String(method || "GET").toUpperCase();
+  if (AUTH.viewer && m !== "GET" && m !== "HEAD") throw new Error("This is a view-only account, so changes are turned off.");
+}
 async function sbFetch(cfg, path, options = {}) {
+  viewOnlyGuard(options.method);
   const res = await fetch(cfg.url.replace(/\/$/, "") + "/rest/v1/" + path, {
     ...options,
-    headers: { apikey: cfg.key, Authorization: "Bearer " + cfg.key, "Content-Type": "application/json", ...(options.headers || {}) },
+    headers: { apikey: cfg.key, Authorization: "Bearer " + (AUTH.token || cfg.key), "Content-Type": "application/json", ...(options.headers || {}) },
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
@@ -320,9 +356,10 @@ async function sbFetchAll(cfg, basePath, pageSize = 1000) {
   return all;
 }
 async function sbUploadFile(cfg, path, file) {
+  viewOnlyGuard("POST");
   const res = await fetch(cfg.url.replace(/\/$/, "") + "/storage/v1/object/imports/" + path, {
     method: "POST",
-    headers: { apikey: cfg.key, Authorization: "Bearer " + cfg.key, "Content-Type": file.type || "application/octet-stream", "x-upsert": "true" },
+    headers: { apikey: cfg.key, Authorization: "Bearer " + (AUTH.token || cfg.key), "Content-Type": file.type || "application/octet-stream", "x-upsert": "true" },
     body: file,
   });
   if (!res.ok) throw new Error("Storage upload failed: " + res.status);
@@ -330,7 +367,7 @@ async function sbUploadFile(cfg, path, file) {
 }
 async function sbDownloadFile(cfg, path, downloadName) {
   const res = await fetch(cfg.url.replace(/\/$/, "") + "/storage/v1/object/imports/" + path, {
-    headers: { apikey: cfg.key, Authorization: "Bearer " + cfg.key },
+    headers: { apikey: cfg.key, Authorization: "Bearer " + (AUTH.token || cfg.key) },
   });
   if (!res.ok) throw new Error("Could not fetch the original file (it may not have been saved, or storage isn't set up yet).");
   const blob = await res.blob();
@@ -340,6 +377,28 @@ async function sbDownloadFile(cfg, path, downloadName) {
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
   URL.revokeObjectURL(url);
 }
+// "What's new" page: newest first, plain English.
+const CHANGELOG = [
+  { when: "Dec 15–17, 2026", items: [
+    "View-only sign-in so partners can see every number without being able to change anything.",
+    "The left menu now stays in place while you scroll the page.",
+    "Effective-date buttons (YTD, Q1–Q4, AEP, OEP, All time, Custom) on the Dashboard financials, Membership, Agents tab, agent profiles and Company tab.",
+    "Membership by carrier on the Dashboard, and status ratios by carrier on the Agents tab and each agent's profile.",
+    "The Monthly trend chart ignores payment dates that are obvious typos, so one bad row can't stretch it.",
+  ] },
+  { when: "Earlier in the beta", items: [
+    "Full membership status model: Active, Application Submitted, Cancelled, Future Disenrollment, Rapid Disenrollment, Term and No status, each shown as a share of the whole book.",
+    "Future Disenrollment now checks whether the client is moving to another plan, using close name matching.",
+    "Rapid disenrollment rate per agent.",
+    "Bonuses and other income can be entered by hand and count in gross and net revenue.",
+    "Expense uploads add new agents to the directory automatically.",
+    "Agent ROI counts first-year sales only, with a lifetime total shown separately.",
+    "Agent profiles show earnings even when no money was invested in that agent.",
+    "Agent payables open on the latest month of data.",
+    "The Invested (YTD) card opens every investment entry for that agent.",
+    "Source labels on membership uploads, with a reminder of the labels used before.",
+  ] },
+];
 const SETUP_SQL = `create table policies (
   id uuid primary key default gen_random_uuid(),
   carrier text not null,
@@ -749,6 +808,13 @@ export default function App() {
     try { localStorage.setItem("pt-theme", darkMode ? "dark" : "light"); } catch (e) { /* ignore */ }
   }, [darkMode]);
   const [view, setView] = useState("dashboard");
+  const [session, setSession] = useState(null);
+  const [userRole, setUserRole] = useState(null);
+  const [authGate, setAuthGate] = useState(false);
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPass, setLoginPass] = useState("");
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState("");
   const [records, setRecords] = useState([]);
   const [batches, setBatches] = useState([]);
   const [carrierMappings, setCarrierMappings] = useState({});
@@ -833,8 +899,81 @@ export default function App() {
     } catch (e) { setOtherIncomeAvailable(false); }
   }
 
+  // Sign in: the signed-in account decides what you can do (owner or view-only).
+  async function enterAsUser(cfg, sess) {
+    AUTH.token = sess.access_token; AUTH.session = sess; AUTH.viewer = false;
+    let role = null;
+    try {
+      const rows = await sbFetch(cfg, "app_roles?select=role");
+      role = rows && rows[0] ? rows[0].role : null;
+    } catch (e) {
+      // Access list not created yet: behave as before (owner), the database decides what is allowed.
+      if (/ 404|PGRST205|42P01/i.test(String(e.message))) role = "owner";
+    }
+    if (!role) {
+      AUTH.token = null; AUTH.session = null;
+      try { await storage.delete("pt-session", false); } catch (e) {}
+      setAuthGate(true); setLoading(false);
+      setLoginError("This account isn't on the access list yet. Ask Charles to add your email.");
+      return;
+    }
+    AUTH.viewer = role !== "owner";
+    setSession(sess); setUserRole(role);
+    await sbFetch(cfg, "policies?select=id&limit=1");
+    setCloudCfg(cfg); setCloudStatus("connected");
+    await loadFromCloud(cfg);
+    setAuthGate(false); setLoading(false);
+  }
+  async function submitLogin(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    const cfg = getEnvCfg();
+    if (!cfg) return;
+    setLoginBusy(true); setLoginError("");
+    try {
+      const sess = await sbSignIn(cfg, loginEmail.trim(), loginPass);
+      try { await storage.set("pt-session", JSON.stringify(sess), false); } catch (e2) {}
+      setLoginPass("");
+      await enterAsUser(cfg, sess);
+    } catch (err) { setLoginError(err.message); }
+    setLoginBusy(false);
+  }
+  async function signOut() {
+    try { await storage.delete("pt-session", false); } catch (e) {}
+    AUTH.token = null; AUTH.session = null; AUTH.viewer = false;
+    window.location.reload();
+  }
+  // Keep the sign-in fresh while the page stays open.
+  useEffect(() => {
+    if (!session) return undefined;
+    const id = setInterval(async () => {
+      const cfg = getEnvCfg();
+      if (!cfg || !AUTH.session) return;
+      try {
+        const n = await sbRefreshSession(cfg, AUTH.session);
+        AUTH.token = n.access_token; AUTH.session = n;
+        try { await storage.set("pt-session", JSON.stringify(n), false); } catch (e) {}
+      } catch (e) { /* the next request will ask you to sign in again */ }
+    }, 40 * 60 * 1000);
+    return () => clearInterval(id);
+  }, [session && session.email]);
+
   useEffect(() => {
     (async () => {
+      const envCfg = getEnvCfg();
+      if (envCfg) {
+        let sess = null;
+        try { const sv = await storage.get("pt-session", false); if (sv) sess = JSON.parse(sv.value); } catch (e) {}
+        if (sess && sess.refresh_token) {
+          try {
+            if (!sess.expires_at || sess.expires_at - Date.now() < 120000) sess = await sbRefreshSession(envCfg, sess);
+            try { await storage.set("pt-session", JSON.stringify(sess), false); } catch (e) {}
+            await enterAsUser(envCfg, sess);
+            return;
+          } catch (e) { /* fall through to the sign-in screen */ }
+        }
+        setAuthGate(true); setLoading(false);
+        return;
+      }
       let cfg = null;
       try {
         const saved = await storage.get("supabase-config", false);
@@ -1847,7 +1986,9 @@ export default function App() {
     setMembershipDrillDown(dd);
   }
   const byMonth = useMemo(() => {
-    const grouped = groupBy(filteredRecords.filter((r) => r.paymentDate), (r) => r.paymentDate.slice(0, 7));
+    const nowY = new Date().getFullYear();
+    // Skip rows whose payment date is clearly a typo (year 6853, 1900...), so one bad row can't stretch the chart.
+    const grouped = groupBy(filteredRecords.filter((r) => r.paymentDate && Number(r.paymentDate.slice(0, 4)) >= 2000 && Number(r.paymentDate.slice(0, 4)) <= nowY + 1), (r) => r.paymentDate.slice(0, 7));
     return grouped.sort((a, b) => a.key.localeCompare(b.key));
   }, [filteredRecords]);
   const activeCarrierCount = useMemo(() => {
@@ -3427,7 +3568,34 @@ export default function App() {
     return <div className="pt-app pt-loading"><style>{CSS}</style>Loading your data…</div>;
   }
 
-  const NAV = [
+  if (authGate) {
+    return (
+      <div className="pt-app pt-loading">
+        <style>{CSS}</style>
+        <form onSubmit={submitLogin} className="pt-card" style={{ width: 340, maxWidth: "92vw", textAlign: "center", color: "var(--ink-2)" }}>
+          <div className="pt-brand-logo-wrap" style={{ display: "inline-block", marginBottom: 14 }}>
+            <img src={A1B_LOGO} alt="All In One Benefits" className="pt-brand-logo" />
+          </div>
+          <h3 style={{ margin: "0 0 4px" }}>Ledger</h3>
+          <p className="pt-hint" style={{ marginBottom: 14 }}>Sign in to see the numbers.</p>
+          <div className="pt-field" style={{ textAlign: "left" }}>
+            <label>Email</label>
+            <input type="email" autoComplete="username" value={loginEmail} onChange={(e) => setLoginEmail(e.target.value)} />
+          </div>
+          <div className="pt-field" style={{ textAlign: "left" }}>
+            <label>Password</label>
+            <input type="password" autoComplete="current-password" value={loginPass} onChange={(e) => setLoginPass(e.target.value)} />
+          </div>
+          {loginError && <p className="pt-error" style={{ textAlign: "left" }}>{loginError}</p>}
+          <button type="submit" className="pt-btn primary" style={{ width: "100%", justifyContent: "center", marginTop: 12 }} disabled={loginBusy || !loginEmail || !loginPass}>{loginBusy ? "Signing in…" : "Sign in"}</button>
+        </form>
+      </div>
+    );
+  }
+
+  const isViewer = !!session && userRole !== "owner";
+  const viewerHidden = ["import", "manage", "settings"];
+  const NAV_ALL = [
     { key: "dashboard", label: "Dashboard", icon: LayoutDashboard },
     { key: "import", label: "Import statement", icon: UploadCloud },
     { key: "agents", label: "Agents", icon: Users },
@@ -3439,7 +3607,9 @@ export default function App() {
     { key: "payables", label: "Agent payables", icon: UserPlus },
     { key: "marketing", label: "Marketing budget", icon: Layers },
     { key: "settings", label: "Database connection", icon: Settings },
+    { key: "whatsnew", label: "What's new", icon: Sparkles },
   ];
+  const NAV = (isViewer ? NAV_ALL.filter((n) => viewerHidden.indexOf(n.key) === -1) : NAV_ALL).concat(session ? [{ key: "signout", label: "Sign out", icon: X }] : []);
 
   return (
     <div className={"pt-app" + (darkMode ? " pt-dark" : "")}>
@@ -3453,7 +3623,7 @@ export default function App() {
         </div>
         <nav className="pt-nav">
           {NAV.map((n) => (
-            <button key={n.key} className={"pt-nav-item" + (view === n.key ? " active" : "")} onClick={() => { if (n.key === "manage") { setManageViewAll(false); } setView(n.key); }}>
+            <button key={n.key} className={"pt-nav-item" + (view === n.key ? " active" : "")} onClick={() => { if (n.key === "signout") { signOut(); return; } if (n.key === "manage") { setManageViewAll(false); } setView(n.key); }}>
               <n.icon size={17} strokeWidth={1.75} />
               <span>{n.label}</span>
               {n.key === "directory" && unmatchedAgentNames.length > 0 && <span className="pt-nav-badge">{unmatchedAgentNames.length}</span>}
@@ -3468,6 +3638,7 @@ export default function App() {
             {cloudCfg ? <Cloud size={12} /> : <CloudOff size={12} />}
             {cloudCfg ? "Cloud connected" : "Local only"}
           </div>
+          {session && <div className="pt-footer-sub" style={{ marginBottom: 10 }}>{session.email}{isViewer ? " · View only" : " · Owner"}</div>}
           <div className="pt-footer-label">All-time production</div>
           <div className="pt-footer-value"><Money v={totalAllRevenue} /></div>
           <div className="pt-footer-sub">{records.length.toLocaleString()} commission rows</div>
@@ -5472,6 +5643,20 @@ export default function App() {
               bar: <MembershipPeriodBar preset={memPreset} setPreset={setMemPreset} year={memYear} setYear={setMemYear} years={memYears} from={memFrom} setFrom={setMemFrom} to={memTo} setTo={setMemTo} carriers={memCarriers} carrier={memCarrier} setCarrier={setMemCarrier} undated={undatedPolicyCount} />,
               label: membershipPeriodLabel, carrier: memCarrier, book: agentBookStats, eff: companyEff,
             }} />
+        )}
+
+        {view === "whatsnew" && (
+          <div>
+            <div className="pt-page-head"><div><h1>What's new</h1><p>Every change made to Ledger, newest first.</p></div></div>
+            {CHANGELOG.map((c) => (
+              <div className="pt-card" key={c.when}>
+                <h3 style={{ marginTop: 0 }}>{c.when}</h3>
+                <ul style={{ margin: 0, paddingLeft: 20, lineHeight: 1.7 }}>
+                  {c.items.map((it, i) => <li key={i}>{it}</li>)}
+                </ul>
+              </div>
+            ))}
+          </div>
         )}
 
         {view === "marketing" && (
