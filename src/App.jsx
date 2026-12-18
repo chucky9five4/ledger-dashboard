@@ -3653,7 +3653,7 @@ export default function App() {
   }
 
   const isViewer = !!session && userRole !== "owner";
-  const viewerHidden = ["import", "manage", "settings"];
+  const viewerHidden = ["import", "manage", "settings", "payables"];
   const NAV_ALL = [
     { key: "dashboard", label: "Dashboard", icon: LayoutDashboard },
     { key: "import", label: "Import statement", icon: UploadCloud },
