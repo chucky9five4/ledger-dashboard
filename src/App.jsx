@@ -297,7 +297,7 @@ function statusBucket(status) {
 // ---- Sign-in (Supabase Auth). Owners can change data; viewers can only look. ----
 // The signed-in token replaces the shared key in every request. For a viewer the app
 // also refuses to send any change at all, and the database refuses it too (row-level security).
-const AUTH = { token: null, viewer: false, session: null, lastActive: 0 };
+const AUTH = { token: null, viewer: false, session: null, lastActive: 0, expired: false, onExpire: null };
 // Signed out automatically after this long with no clicks, taps, scrolling or typing.
 const IDLE_MINUTES = 20;
 const IDLE_MS = IDLE_MINUTES * 60 * 1000;
@@ -330,6 +330,7 @@ async function sbRefreshSession(cfg, sess) {
   return packSession(j, sess.email);
 }
 function viewOnlyGuard(method) {
+  if (AUTH.expired) throw new Error("Your session has expired, so nothing was saved. Please sign in again.");
   const m = String(method || "GET").toUpperCase();
   if (AUTH.viewer && m !== "GET" && m !== "HEAD") throw new Error("This is a view-only account, so changes are turned off.");
 }
@@ -340,6 +341,7 @@ async function sbFetch(cfg, path, options = {}) {
     headers: { apikey: cfg.key, Authorization: "Bearer " + (AUTH.token || cfg.key), "Content-Type": "application/json", ...(options.headers || {}) },
   });
   if (!res.ok) {
+    if (res.status === 401 && AUTH.session && AUTH.onExpire) AUTH.onExpire();
     const text = await res.text().catch(() => "");
     throw new Error("Supabase error " + res.status + ": " + text.slice(0, 200));
   }
@@ -819,6 +821,7 @@ export default function App() {
   const [loginPass, setLoginPass] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState("");
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [records, setRecords] = useState([]);
   const [batches, setBatches] = useState([]);
   const [carrierMappings, setCarrierMappings] = useState({});
@@ -949,29 +952,46 @@ export default function App() {
     AUTH.token = null; AUTH.session = null; AUTH.viewer = false;
     window.location.reload();
   }
+  // The session ran out (20 minutes idle, or the server says the sign-in is no longer valid).
+  // Show a pop-up that blocks the page, and stop every request so nothing can be half-saved.
+  function expireSession() {
+    if (AUTH.expired) return;
+    AUTH.expired = true;
+    try { window.localStorage.removeItem("pt-session"); window.localStorage.removeItem("pt-last-active"); } catch (e) {}
+    AUTH.token = null; AUTH.session = null; AUTH.viewer = true;
+    setSessionExpired(true);
+  }
   // Automatic sign-out after IDLE_MINUTES without activity (also checks when you come back to a sleeping tab).
   useEffect(() => {
     if (!session) return undefined;
     AUTH.lastActive = Date.now();
     let lastSaved = 0;
     const bump = () => {
+      if (AUTH.expired) return;
       const n = Date.now();
       AUTH.lastActive = n;
       if (n - lastSaved > 15000) { lastSaved = n; try { window.localStorage.setItem("pt-last-active", String(n)); } catch (e) {} }
     };
     const evs = ["mousemove", "mousedown", "keydown", "touchstart", "scroll", "click", "wheel"];
     evs.forEach((ev) => window.addEventListener(ev, bump, { passive: true }));
-    const id = setInterval(() => {
+    const check = () => {
       let stored = 0;
       try { stored = Number(window.localStorage.getItem("pt-last-active")) || 0; } catch (e) {}
       const last = Math.max(AUTH.lastActive || 0, stored);
-      if (Date.now() - last > IDLE_MS) {
-        try { window.localStorage.setItem("pt-idle-out", "1"); window.localStorage.removeItem("pt-session"); } catch (e) {}
-        AUTH.token = null; AUTH.session = null; AUTH.viewer = false;
-        window.location.reload();
-      }
-    }, 15000);
-    return () => { evs.forEach((ev) => window.removeEventListener(ev, bump)); clearInterval(id); };
+      if (Date.now() - last > IDLE_MS) expireSession();
+    };
+    const id = setInterval(check, 15000);
+    const onWake = () => { if (!document.hidden) check(); };
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("focus", onWake);
+    AUTH.onExpire = expireSession;
+    return () => {
+      evs.forEach((ev) => window.removeEventListener(ev, bump));
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("focus", onWake);
+      clearInterval(id);
+      AUTH.onExpire = null;
+    };
   }, [session && session.email]);
   // Keep the sign-in fresh while the page stays open.
   useEffect(() => {
@@ -3653,6 +3673,16 @@ export default function App() {
   return (
     <div className={"pt-app" + (darkMode ? " pt-dark" : "")}>
       <style>{CSS}</style>
+      {sessionExpired && (
+        <div className="pt-modal-backdrop" style={{ alignItems: "center", background: "rgba(10,14,24,0.78)", zIndex: 5000 }} role="alertdialog" aria-modal="true">
+          <div className="pt-modal" style={{ maxWidth: 420, textAlign: "center", padding: 28 }}>
+            <AlertTriangle size={34} style={{ color: "#CE3334", marginBottom: 8 }} />
+            <h2 style={{ margin: "0 0 8px" }}>Your session has expired</h2>
+            <p style={{ margin: "0 0 18px", lineHeight: 1.5 }}>You were signed out after {IDLE_MINUTES} minutes without activity. Anything entered on this page was not saved. Please sign in again to continue.</p>
+            <button className="pt-btn primary" style={{ width: "100%", justifyContent: "center" }} onClick={() => window.location.reload()}>Sign in again</button>
+          </div>
+        </div>
+      )}
       <aside className="pt-sidebar">
         <div className="pt-brand">
           <div className="pt-brand-logo-wrap">
