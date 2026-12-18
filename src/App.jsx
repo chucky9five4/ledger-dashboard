@@ -2083,6 +2083,8 @@ export default function App() {
     const grouped = groupBy(filteredRecords.filter((r) => r.paymentDate && Number(r.paymentDate.slice(0, 4)) >= 2000 && Number(r.paymentDate.slice(0, 4)) <= nowY + 1), (r) => r.paymentDate.slice(0, 7));
     return grouped.sort((a, b) => a.key.localeCompare(b.key));
   }, [filteredRecords]);
+  const [trendRef, trendW] = useElementWidth();
+  const trendAx = monthAxisProps(trendW, byMonth.length, 54);
   const activeCarrierCount = useMemo(() => {
     const commissionCarriers = filteredRecords.map((r) => r.carrier);
     const membershipCarriers = membershipRecords
@@ -3918,15 +3920,17 @@ export default function App() {
 
                 <div className="pt-card">
                   <h3>Monthly trend (by payment date)</h3>
-                  <ResponsiveContainer width="100%" height={220}>
+                  <div ref={trendRef}>
+                  <ResponsiveContainer width="100%" height={trendAx.angle ? 250 : 220}>
                     <LineChart data={byMonth} margin={{ top: 8, right: 8, left: 0, bottom: 8 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#E2E4E9" vertical={false} />
-                      <XAxis dataKey="key" tick={{ fontSize: 11, fill: "#64748B" }} axisLine={{ stroke: "#E2E4E9" }} tickLine={false} />
+                      <XAxis dataKey="key" {...trendAx} tick={{ fontSize: 11, fill: "#64748B" }} axisLine={{ stroke: "#E2E4E9" }} tickLine={false} />
                       <YAxis tick={{ fontSize: 11, fill: "#64748B" }} axisLine={false} tickLine={false} tickFormatter={(v) => fmtMoneyShort(v)} />
                       <Tooltip formatter={(v) => fmtMoney(v)} contentStyle={{ fontSize: 12, borderRadius: 6, border: "1px solid #E2E4E9" }} />
                       <Line type="monotone" dataKey="revenue" stroke="#243C80" strokeWidth={2} dot={{ r: 3 }} />
                     </LineChart>
                   </ResponsiveContainer>
+                  </div>
                 </div>
               </>
             )}
@@ -5908,6 +5912,28 @@ function expenseKey(e) {
 function roiPct(income, invested) {
   return invested > 0 ? ((income - invested) / invested) * 100 : null;
 }
+// Month-label spacing for charts. When the chart is too narrow for every label to fit
+// (a phone, or a split-screen tablet), the labels tilt and some are skipped, so they stay readable.
+function useElementWidth() {
+  const [el, setEl] = useState(null);
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    if (!el) return undefined;
+    const read = () => setWidth(el.clientWidth || 0);
+    read();
+    if (typeof ResizeObserver === "undefined") { window.addEventListener("resize", read); return () => window.removeEventListener("resize", read); }
+    const ro = new ResizeObserver(read);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [el]);
+  return [setEl, width];
+}
+function monthAxisProps(width, count, perLabel = 38) {
+  if (!width || !count) return { interval: 0 };
+  if (width / count >= perLabel) return { interval: 0 };
+  const step = Math.max(1, Math.ceil((count * 20) / Math.max(120, width - 60)));
+  return { interval: step - 1, angle: -45, textAnchor: "end", height: 54, tickMargin: 4 };
+}
 function fmtPct(p) {
   if (p === null || p === undefined || isNaN(p)) return "—";
   return (p < 0 ? "-" : "") + Math.abs(p).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + "%";
@@ -5941,13 +5967,16 @@ function RoiTooltip({ active, payload }) {
 }
 function RoiCharts({ series, spendName = "Invested", incomeName = "Net revenue" }) {
   const axisTick = { fontSize: 10, fill: "#64748B" };
+  const [wrapRef, wrapW] = useElementWidth();
+  const ax = monthAxisProps(wrapW, series.length);
   return (
     <>
       <div className="pt-mini-label" style={{ marginTop: 14 }}>{incomeName} vs. {spendName.toLowerCase()}, by month</div>
-      <ResponsiveContainer width="100%" height={240}>
+      <div ref={wrapRef}>
+      <ResponsiveContainer width="100%" height={ax.angle ? 270 : 240}>
         <BarChart data={series} margin={{ top: 8, right: 8, left: 0, bottom: 8 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#E2E4E9" vertical={false} />
-          <XAxis dataKey="label" interval={0} tick={axisTick} axisLine={{ stroke: "#E2E4E9" }} tickLine={false} />
+          <XAxis dataKey="label" {...ax} tick={axisTick} axisLine={{ stroke: "#E2E4E9" }} tickLine={false} />
           <YAxis tick={{ fontSize: 11, fill: "#64748B" }} axisLine={false} tickLine={false} tickFormatter={(v) => fmtMoneyShort(v)} />
           <Tooltip content={<RoiTooltip />} />
           <Legend verticalAlign="top" height={24} iconType="square" wrapperStyle={{ fontSize: 12 }} />
@@ -5955,6 +5984,7 @@ function RoiCharts({ series, spendName = "Invested", incomeName = "Net revenue" 
           <Bar dataKey="invested" name={spendName} fill="#64748B" radius={[3, 3, 0, 0]} />
         </BarChart>
       </ResponsiveContainer>
+      </div>
     </>
   );
 }
@@ -6784,6 +6814,8 @@ function MonthlyRevenueChart({ entityName, entityLabel = "Agent", placeholder = 
   const data = months.map((m) => ({ month: m, label: fmtMonthShort(m), revenue: entityMonths[m] || 0, production: prodMonths[m] || 0 }));
   const total = data.reduce((s, d) => s + d.revenue, 0);
   const totalProd = data.reduce((s, d) => s + d.production, 0);
+  const [wrapRef, wrapW] = useElementWidth();
+  const ax = monthAxisProps(wrapW, data.length);
   function choose(name) {
     onPick(name);
     setQuery("");
@@ -6822,10 +6854,11 @@ function MonthlyRevenueChart({ entityName, entityLabel = "Agent", placeholder = 
         {isCustom && <button className="pt-btn ghost small" onClick={onReset}>Reset to top {entityLabel.toLowerCase()}</button>}
       </div>
       <p className="pt-hint" style={{ marginBottom: 8 }}>Revenue by month (payment date): {fmtMoney(total)}. Production by month (effective date): {totalProd} {totalProd === 1 ? "member" : "members"}. Totals cover the months shown.</p>
-      <ResponsiveContainer width="100%" height={240}>
+      <div ref={wrapRef}>
+      <ResponsiveContainer width="100%" height={ax.angle ? 270 : 240}>
         <BarChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 8 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#E2E4E9" vertical={false} />
-          <XAxis dataKey="label" interval={0} tick={{ fontSize: 10, fill: "#64748B" }} axisLine={{ stroke: "#E2E4E9" }} tickLine={false} />
+          <XAxis dataKey="label" {...ax} tick={{ fontSize: 10, fill: "#64748B" }} axisLine={{ stroke: "#E2E4E9" }} tickLine={false} />
           <YAxis yAxisId="rev" tick={{ fontSize: 11, fill: "#64748B" }} axisLine={false} tickLine={false} tickFormatter={(v) => fmtMoneyShort(v)} />
           <YAxis yAxisId="prod" orientation="right" allowDecimals={false} tick={{ fontSize: 11, fill: "#64748B" }} axisLine={false} tickLine={false} />
           <Tooltip content={<MonthlyRevenueTooltip />} />
@@ -6834,6 +6867,7 @@ function MonthlyRevenueChart({ entityName, entityLabel = "Agent", placeholder = 
           <Bar yAxisId="prod" dataKey="production" fill="#1E2A3A" radius={[3, 3, 0, 0]} />
         </BarChart>
       </ResponsiveContainer>
+      </div>
     </div>
   );
 }
